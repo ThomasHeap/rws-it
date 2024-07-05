@@ -8,7 +8,7 @@ import numpy as np
 import bitsandbytes as bnb
 from accelerate import Accelerator
 
-from src.rws-it.utils import RWSITDataCollatorWithPadding
+from src.rws_it.utils import RWSITDataCollatorWithPadding
 
 from torch import nn
 from transformers.trainer_pt_utils import get_parameter_names
