@@ -148,7 +148,7 @@ def loss_fn(batch, Q_model, P_model, reward_model, num_samples=8, beta=0.1):
     
     wks = []
     log_Q_y_ks = []
-    for i in range(num_samples):
+    for _ in range(num_samples):
         outputs = Q_model.generate(batch['prompt_Q_input_ids'], attention_mask=batch['prompt_Q_attention_mask'], 
                                  max_new_tokens=max_length, return_dict_in_generate=True, output_scores=True)
         
@@ -185,17 +185,15 @@ Q_model.train()
 #GPT prompt
 "For the following query to a chatbot, which response is more helpful? Query: <the user query> Response A: <either the test method or baseline> Response B: <the other response>"
 
+eval_set = load_dataset("tatsu-lab/alpaca_eval", "alpaca_eval")["eval"]
+
 for epoch in range(num_epochs):
     for step, batch in enumerate(train_dataloader):
         
-        #double items in the batch
-        double_batch = {k: t.vstack([v, v]).to(device) for k, v in batch.items()}
         batch = {k: v.to(device) for k, v in batch.items()}
         
-        #Do we need to somehow not accumulate gradients for the likelihood and prior during the first step?
         
-        #First train Q
-        loss = loss_fn(double_batch, model)
+        loss = loss_fn(batch, model)
         loss = loss / training_args.gradient_accumulation_steps
         accelerator.backward(loss)
         if step % training_args.gradient_accumulation_steps == 0:
@@ -206,5 +204,10 @@ for epoch in range(num_epochs):
         
 
     
-    #Evaluate
+    #make evaluation outputs
+    for example in eval_set:
+        output = Q_model.generate(Q_tokenizer(example['instruction']))
+        example["output"] = Q.tokenizer.decode(output.sequences[0])
+        example['generator'] = 'rws-it'
     
+    eval_set.to_json("outputs.json")
