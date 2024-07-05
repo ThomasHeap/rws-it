@@ -8,6 +8,8 @@ import numpy as np
 import bitsandbytes as bnb
 from accelerate import Accelerator
 
+from src.rws-it.utils import RWSITDataCollatorWithPadding
+
 from torch import nn
 from transformers.trainer_pt_utils import get_parameter_names
 
@@ -60,11 +62,11 @@ P_model = get_peft_model(model, lora_config)
 
 del model
 
-reward_model = get_peft_model(reward_model, lora_config)
+# reward_model = get_peft_model(reward_model, lora_config)
 
 #Load and prepare dataset
 
-dataset = load_dataset("alespalla/chatbot_instruction_prompts", name='all', trust_remote_code=True, cache_dir=cache_dir)
+dataset = load_dataset("alespalla/chatbot_instruction_prompts", trust_remote_code=True, cache_dir=cache_dir)
 
 
 def tokenize_function(examples):  
@@ -76,12 +78,12 @@ def tokenize_function(examples):
     
     return batch
 
-tokenized_datasets = dataset.map(tokenize_function, batched=True)
+tokenized_datasets = dataset.map(tokenize_function)
 tokenized_datasets.remove_columns(["prompt", "response"])
 tokenized_datasets.set_format("torch")
 
 batch_size = 8
-data_collator = DataCollatorWithPadding(Q_tokenizer)
+data_collator = RWSITDataCollatorWithPadding(Q_tokenizer)
 train_dataloader = DataLoader(tokenized_datasets['train'], shuffle=True, batch_size=batch_size, collate_fn=data_collator)
 eval_dataloader = DataLoader(tokenized_datasets['test'], batch_size=batch_size, collate_fn=data_collator)
 
@@ -136,7 +138,7 @@ optimizer = bnb.optim.Adam8bit(
 num_epochs = 1
 max_length = 256
 
-num_training_steps = len(tokenized_datasets["dev"]) * num_epochs
+num_training_steps = len(tokenized_datasets["train"]) * num_epochs
 lr_scheduler = get_scheduler(
     "linear",
     optimizer=optimizer,
@@ -185,7 +187,7 @@ Q_model.train()
 #GPT prompt
 "For the following query to a chatbot, which response is more helpful? Query: <the user query> Response A: <either the test method or baseline> Response B: <the other response>"
 
-eval_set = load_dataset("tatsu-lab/alpaca_eval", "alpaca_eval")["eval"]
+eval_set = load_dataset("tatsu-lab/alpaca_eval", "alpaca_eval", trust_remote_code=True, cache_dir=cache_dir)["eval"]
 
 for epoch in range(num_epochs):
     for step, batch in enumerate(train_dataloader):
