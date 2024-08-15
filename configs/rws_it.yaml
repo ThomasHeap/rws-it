@@ -1,0 +1,36 @@
+---
+policy_model_id: "tlc4418/pythia_1.4b_sft_policy"
+reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
+args.gold_reward_model_id: "tatsu-lab/alpaca-farm-reward-model-human-wdiff"
+rollout_batch_size: 16
+weight_decay: 1e-6
+adam_beta1: 0.9
+adam_beta2: 0.95
+adam_epsilon: 1e-8
+learning_rate: 1e-7
+max_length: 2048
+temperature: 0.5
+top_k: 0
+top_p: 1.0
+batch_size: 4
+eval_batch_size: 16
+gradient_accumulation_steps: 2
+rebel:
+  noptepochs: 4
+task:
+  penalty_reward_value: -4
+  query_length: 1024
+  response_length: 1024
+reward:
+  use_adaptive_kl: False
+  kl_coef: 0.05
+  rebel_epochs: 20
+wandb:
+  use_wandb: false
+  project: "rebel"
+  entity: "pythia"
+  run_name: "rebel"
+  resume_from_checkpoint: false
+  log_dir: "logs"
+
+

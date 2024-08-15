@@ -1,30 +1,27 @@
-import torch as t
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, DataCollatorWithPadding, AdamW, get_scheduler, TrainingArguments, AutoModelForSequenceClassification
+import torch as t 
+from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, AutoModelForSequenceClassification, AutoModel
 from peft import LoraConfig, get_peft_model
 from datasets import load_dataset
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
-import numpy as np
+from rws_it.data_collators import RWSITDataCollatorWithPadding
+from rws_it.evaluation import score
+from rws_it.rws_it import rws_it
 import bitsandbytes as bnb
 from accelerate import Accelerator
 import torch.nn.functional as F
-from src.rws_it.utils import RWSITDataCollatorWithPadding
-
 from torch import nn
 from transformers.trainer_pt_utils import get_parameter_names
-
-import evaluate
+import omegaconf
+import json 
+        
 
 cache_dir = '../cache'
 
 device = t.device("cuda" if t.cuda.is_available() else "cpu")
-device = t.device("cpu")
-# Load the 8b llama model
-#model_id = "google/gemma-1.1-2b-it"
 
 
-Q_model_id = "meta-llama/Meta-Llama-3-8B"
-reward_model_id = "OpenAssistant/reward-model-deberta-v3-large-v2"
+args = omegaconf.OmegaConf.load('configs/rws_it.yaml')
 
 bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
@@ -33,202 +30,165 @@ bnb_config = BitsAndBytesConfig(
     bnb_4bit_compute_dtype=t.bfloat16
 )
 
+def get_models(args):           
+    # Load model
+    policy = AutoModelForCausalLM.from_pretrained(args.policy_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
 
-## Q
+    # Load tokenizer
+    policy_tokenizer = AutoTokenizer.from_pretrained(args.policy_model_id, padding_side='left', trust_remote_code=True, cache_dir=cache_dir)   
+    
+    # Load reward model
+    reward_model = AutoModelForSequenceClassification.from_pretrained(args.reward_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
+    
+    # load reward tokenizer
+    reward_tokenizer = AutoTokenizer.from_pretrained(args.reward_model_id, padding_side='left', trust_remote_code=True, cache_dir=cache_dir)
+    
+    #reference model
+    reference_model = AutoModelForCausalLM.from_pretrained(args.policy_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
+    
+    
+    return policy, policy_tokenizer, reward_model, reward_tokenizer, reference_model
+    
+policy, policy_tokenizer, reward_model, reward_tokenizer, reference_model = get_models(args)
 
-# Load model
-model = AutoModelForCausalLM.from_pretrained(Q_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
+#Set up weights and biases
+if args.wandb.use_wandb:
+    import wandb
 
-# Load tokenizer
-Q_tokenizer = AutoTokenizer.from_pretrained(Q_model_id, trust_remote_code=True, cache_dir=cache_dir)
-# Q_tokenizer.add_special_tokens({'pad_token': '<PAD>'})
+    wandb_name = 'RWS_IT'
+    wandb.init(
+        project="finetuning",
+        entity=args.wandb.wandb_entity,
+        resume=args.wandb.resume_from_checkpoint,
+        name=f"{wandb_name}-{args.wandb.log_dir}-finetuned",
+        config=args,
+    )
+    
 
-# Reward model
-reward_model = AutoModelForSequenceClassification.from_pretrained(reward_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
-reward_tokenizer = AutoTokenizer.from_pretrained(reward_model_id, cache_dir=cache_dir)
-# reward_tokenizer.add_special_tokens({'pad_token': '<PAD>'})
+#Set up LORA adapters
 
 # Load LoRA configuration
 lora_config = LoraConfig(
     r=8,
     lora_alpha=32,
-    target_modules=["q_proj", "o_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "down_proj"],
+    target_modules=["query_key_value", "xxx"],
     lora_dropout=0.05,
     bias="none",
     task_type="CAUSAL_LM"
 )
 
-model.enable_input_require_grads()
-Q_model = get_peft_model(model, lora_config)
-P_model = get_peft_model(model, lora_config)
-
-del model
+# gradient_checkpointing_kwargs={"use_reentrant": False}
+policy.enable_input_require_grads()
+policy.gradient_checkpointing_enable()
+policy = get_peft_model(policy, lora_config)
 
 reward_model_lora_config = LoraConfig(
     target_modules=['query_proj', 'value_proj'],
-    r=8,
+    r=4,
     lora_alpha=32,
 )
-
 reward_model = get_peft_model(reward_model, reward_model_lora_config)
 for p in reward_model.parameters(): p.requires_grad = False
-for p in P_model.parameters(): p.requires_grad = False
+
 #Load and prepare dataset
-
-dataset = load_dataset("alespalla/chatbot_instruction_prompts", trust_remote_code=True, cache_dir=cache_dir)
-
+dataset = load_dataset("tatsu-lab/alpaca_farm", "alpaca_instructions", trust_remote_code=True, cache_dir=cache_dir)
 
 def tokenize_function(examples):  
     batch = {}
-    batch['prompt_Q_input_ids'] = Q_tokenizer(examples["prompt"], add_special_tokens=False)['input_ids']
-    batch['prompt_Q_attention_mask'] = Q_tokenizer(examples["prompt"], add_special_tokens=False)['attention_mask']
-    batch['prompt_reward_input_ids'] = reward_tokenizer(examples["prompt"], add_special_tokens=False)['input_ids']
-    batch['prompt_reward_attention_mask'] = reward_tokenizer(examples["prompt"], add_special_tokens=False)['attention_mask']
+    batch['prompt_policy_input_ids'] = policy_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['input_ids']
+    batch['prompt_policy_attention_mask'] = policy_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['attention_mask']
+    batch['prompt_reward_input_ids'] = reward_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['input_ids']
+    batch['prompt_reward_attention_mask'] = reward_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['attention_mask']
+    batch['prompt_reference_mask'] = policy_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False) == policy_tokenizer.pad_token_id
     
     return batch
 
 tokenized_datasets = dataset.map(tokenize_function)
 
-tokenized_datasets = tokenized_datasets.remove_columns(["prompt", "response"])
+# print(tokenized_datasets)
+cols = dataset['preference'].column_names
+tokenized_datasets = tokenized_datasets.remove_columns(cols)
 tokenized_datasets.set_format("torch")
+del dataset
 
-batch_size = 4
-data_collator = RWSITDataCollatorWithPadding(Q_tokenizer, reward_tokenizer)
-train_dataloader = DataLoader(tokenized_datasets['train'], shuffle=True, batch_size=batch_size, collate_fn=data_collator)
-eval_dataloader = DataLoader(tokenized_datasets['test'], batch_size=batch_size, collate_fn=data_collator)
-
-
-# training arguments
-
-default_args = {
-    "output_dir": "tmp",
-    "evaluation_strategy": "steps",
-    "num_train_epochs": 1,
-    "log_level": "error",
-    "report_to": "none",
-}   
-
-training_args = TrainingArguments(
-    per_device_train_batch_size=1,
-    gradient_accumulation_steps=4,
-    gradient_checkpointing=True,
-    fp16=False,
-    optim="adafactor",
-    **default_args,
-)
-
+data_collator = RWSITDataCollatorWithPadding(policy_tokenizer, reward_tokenizer, padding_side='left')
+train_dataloader = DataLoader(tokenized_datasets['sft'], shuffle=True, batch_size=args.rollout_batch_size, collate_fn=data_collator)
+val_dataloader = DataLoader(tokenized_datasets['val'], shuffle=False, batch_size=args.eval_batch_size, collate_fn=data_collator)
+#Optimizer
 
 # Prepare optimizer and schedule
-decay_parameters = get_parameter_names(Q_model, [nn.LayerNorm])
+decay_parameters = get_parameter_names(policy, [nn.LayerNorm])
 decay_parameters = [name for name in decay_parameters if "bias" not in name]
 optimizer_grouped_parameters = [
     {
-        "params": [p for n, p in Q_model.named_parameters() if n in decay_parameters],
-        "weight_decay": training_args.weight_decay,
+        "params": [p for n, p in policy.named_parameters() if n in decay_parameters],
+        "weight_decay": args.weight_decay,
     },
     {
-        "params": [p for n, p in Q_model.named_parameters() if n not in decay_parameters],
+        "params": [p for n, p in policy.named_parameters() if n not in decay_parameters],
         "weight_decay": 0.0,
     },
 ]
 
-optimizer_kwargs = {
-    "betas": (training_args.adam_beta1, training_args.adam_beta2),
-    "eps": training_args.adam_epsilon,
-}
-optimizer_kwargs["lr"] = training_args.learning_rate
 optimizer = bnb.optim.Adam8bit(
     optimizer_grouped_parameters,
-    betas=(training_args.adam_beta1, training_args.adam_beta2),
-    eps=training_args.adam_epsilon,
-    lr=training_args.learning_rate,
+    betas=(args.adam_beta1, args.adam_beta2),
+    eps=args.adam_epsilon,
+    lr=args.learning_rate,
 )
 
-
-num_epochs = 1
-max_length = 256
-
-num_training_steps = len(tokenized_datasets["train"]) * num_epochs
-# lr_scheduler = get_scheduler(
-#     "linear",
-#     optimizer=optimizer,
-#     num_warmup_steps=0,
-#     num_training_steps=num_training_steps,
-# )
-
-def loss_fn(batch, Q_model, P_model, reward_model, num_samples=8, beta=0.1):
-    
-    wks = []
-    log_Q_y_ks = []
-    for _ in range(num_samples):
-        prompt_length = batch['prompt_Q_input_ids'].shape[1]
-        outputs = Q_model.generate(batch['prompt_Q_input_ids'], attention_mask=batch['prompt_Q_attention_mask'], 
-                                 max_new_tokens=max_length - prompt_length, return_dict_in_generate=True, output_scores=True,
-                                 pad_token_id=Q_tokenizer.eos_token_id)
-        
-        output_text = Q_tokenizer.batch_decode(outputs.sequences, skip_special_tokens=True)     
-        output_reward_tokenized = reward_tokenizer(output_text, padding=True, truncation=True, return_tensors="pt")['input_ids']
-        question_output = t.cat((batch['prompt_reward_input_ids'], output_reward_tokenized), dim=1)
-        
-        #Q
-        inputs = outputs.sequences
-        #mask out padding tokens
-        mask = (inputs != Q_tokenizer.eos_token_id)
-        logits = Q_model(input_ids=inputs, attention_mask=mask).logits
-        all_logprob = F.log_softmax(logits, dim=-1)
-        log_Q_y_k = t.gather(all_logprob, 2, inputs.unsqueeze(-1)).squeeze(-1).sum(-1)
-       
-        #P
-        logits = P_model(input_ids=inputs, attention_mask=mask).logits
-        all_logprob = F.log_softmax(logits, dim=-1)
-        log_P_y_k = t.gather(all_logprob, 2, inputs.unsqueeze(-1)).squeeze(-1).sum(-1)
-       
-        w_k = ((log_P_y_k * t.exp(beta * reward_model(question_output).logits[0].squeeze(-1)))/(log_Q_y_k))
-        
-        wks.append(w_k)
-        log_Q_y_ks.append(log_Q_y_k)
-        del outputs, output_text, output_reward_tokenized, question_output, inputs, mask, logits, all_logprob, log_P_y_k
-    
-    wks = t.stack(wks)
-    log_Q_y_ks = t.stack(log_Q_y_ks)
-    
-    loss = ((wks / wks.sum() - 1/wks.shape[0]) * log_Q_y_ks).sum()
-    return loss
-
-# gradient_checkpointing_kwargs={"use_reentrant": False}
-Q_model.gradient_checkpointing_enable()
-
 accelerator = Accelerator()
-Q_model, optimizer, dataloader = accelerator.prepare(Q_model, optimizer, train_dataloader)
+policy, optimizer, dataloader = accelerator.prepare(policy, optimizer, train_dataloader)
 
-Q_model.train()
+policy.train()
 
+# Training loop
 
-#GPT prompt
-"For the following query to a chatbot, which response is more helpful? Query: <the user query> Response A: <either the test method or baseline> Response B: <the other response>"
-
-eval_set = load_dataset("tatsu-lab/alpaca_eval", "alpaca_eval", trust_remote_code=True, cache_dir=cache_dir)["eval"]
-
-for epoch in range(num_epochs):
-    for step, batch in enumerate(train_dataloader):
-        
-        batch = {k: v.to(device) for k, v in batch.items()}
-        
-        
-        loss = loss_fn(batch, Q_model, P_model, reward_model)
-        loss = loss / training_args.gradient_accumulation_steps
-        accelerator.backward(-loss)
-        if step % training_args.gradient_accumulation_steps == 0:
-            optimizer.step()
-            optimizer.zero_grad()
-
-        
-
+loss_stats = rws_it(policy, policy_tokenizer, reference_model, reward_model, reward_tokenizer, 
+                    train_dataloader, optimizer, accelerator, args, device)
+            
+            
+#run and save evaluations
+data = []
+for step, batch in enumerate(val_dataloader):
+    query = batch['prompt_policy_input_ids']
     
-    #make evaluation outputs
-    for example in eval_set:
-        output = Q_model.generate(Q_tokenizer(example['instruction']))
-        example["output"] = Q_tokenizer.decode(output.sequences[0])
-        example['generator'] = 'rws-it'
+    query = query.to(device)
+    rm_query = rm_query.to(device)
+    context_length = query.shape[1]
+    query_response = policy.generate(
+        query,
+        max_length=args.max_length,
+        pad_token_id=policy_tokenizer.pad_token_id,
+        num_beams=1,
+        do_sample=True,
+        temperature=args.temperature,
+        top_k=args.eval_top_k,
+        top_p=args.eval_top_p,
+        eos_token_id=policy_tokenizer.eos_token_id,
+        early_stopping=True,
+        use_cache=True,
+        return_dict_in_generate=True
+    )
     
-    eval_set.to_json("outputs.json")
+    response = query_response[:, context_length:]
+    
+    #save to json
+    
+    for j in range(len(batch)):
+        data.append({
+            "prompt": batch["instruction"][j],
+            "answer": response[j]})
+        
+#Run evaluation
+eval_dir = 'data/eval'   
+json.dump(data, open(f"{eval_dir}/eval.json", "w"))
+
+#unload models
+del policy, policy_tokenizer, reward_model, reward_tokenizer, reference_model
+
+#score
+score(args.gold_reward_model_id, eval_dir, args.eval_batch_size)
+
+            
+        
