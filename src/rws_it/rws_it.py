@@ -89,22 +89,14 @@ def rws_it(Q_model, Q_tokenizer, P_model, reward_model, reward_tokenizer, train_
                 )
                 
                 input_ids = rm_response_tokens['input_ids'].to(device)
-                attention_mask = input_ids != reward_tokenizer.pad_token_id
-                out = []
-                mbs = 2
-                for i in range(math.ceil(input_ids.shape[0] / mbs)):
-                    rewards = reward_model(
-                        input_ids=input_ids[i * mbs : (i + 1) * mbs],
-                        attention_mask=attention_mask[i * mbs : (i + 1) * mbs]
-                    )
-                    out.extend(rewards)
-                scores = t.hstack(out)
+                attention_mask = rm_response_tokens['attention_mask'].to(device)
+                reward_scores = reward_model(input_ids=input_ids, attention_mask=attention_mask).logits
                 
-            w_k = ((P_logprob * t.exp(beta * scores))/(Q_logprob))
+            w_k = ((P_logprob * t.exp(args.beta * reward_scores))/(Q_logprob))
             
             wks.append(w_k)
             log_Q_y_ks.append(Q_logprob)
-            del Q_logprob, P_logprob, scores, w_k, response, postprocessed_responses, rm_response_tokens, input_ids, attention_mask, out, rewards, text, sequence_lengths, prompt, responses
+            del Q_logprob, P_logprob, reward_scores, w_k, response, postprocessed_responses, rm_response_tokens, input_ids, attention_mask, text, sequence_lengths, prompt, responses
         
         wks = t.stack(wks)
         log_Q_y_ks = t.stack(log_Q_y_ks)
@@ -125,6 +117,9 @@ def rws_it(Q_model, Q_tokenizer, P_model, reward_model, reward_tokenizer, train_
                     
             batch = {k: v.to(device) for k, v in batch.items()}
             
+            decoded_gens = Q_tokenizer.batch_decode(gens.sequences, skip_special_tokens=True)
+            if step % 100 == 0:
+                print(f"Generated responses at step {step}: {decoded_gens}")
             with accelerator.accumulate(Q_model):
             
                 loss = loss_fn(batch, Q_model, P_model, reward_model, num_samples=args.num_samples, beta=args.beta, max_length=args.max_length)
