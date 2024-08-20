@@ -3,9 +3,9 @@ from setuptools import setup, find_packages
 setup(
     name = "rws_it",
     version = "0.0.1",
-    keywords = ("test", "xxx"),
+    keywords = ["test", "xxx"],
     license = "MIT Licence",
-    packages=['alan'],
+    packages=['rws_it'],
     package_dir={'':'src'},
     python_requires='>=3.9.0',
     install_requires=[
