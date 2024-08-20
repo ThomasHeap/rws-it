@@ -27,9 +27,9 @@ reward:
   rebel_epochs: 20
 wandb:
   use_wandb: false
-  project: "rebel"
+  project: "rws_it"
   entity: "pythia"
-  run_name: "rebel"
+  run_name: "rws_it"
   resume_from_checkpoint: false
   log_dir: "logs"
 
