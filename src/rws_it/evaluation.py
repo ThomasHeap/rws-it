@@ -2,7 +2,7 @@ import torch as t
 from datasets import load_dataset
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 import json
-import Path
+from pathlib import Path
 
 cache_dir = "../cache"
 
@@ -34,6 +34,47 @@ def score(reward_model_name: str,
                     "score": predictions[j].item()})
             
         # save the dataset
-        json.dump(data, open(f"{file}_scored.json"data, "w"))
+        json.dump(data, open(f"{file.stem}_scores.json", "w"))
         
         
+
+def val_loop(val_dataloader, models, device, args):
+    data = []
+    policy, policy_tokenizer, _ = models
+    for step, batch in enumerate(val_dataloader):
+        query = batch['prompt_policy_input_ids']
+
+        query = query.to(device)
+        context_length = query.shape[1]
+        query_response = policy.generate(
+            query,
+            min_new_tokens=args.task.response_length,
+            max_new_tokens=args.task.response_length,
+            pad_token_id=policy_tokenizer.pad_token_id,
+            num_beams=1,
+            do_sample=True,
+            temperature=args.temperature,
+            top_k=args.eval_top_k,
+            top_p=args.eval_top_p,
+            eos_token_id=policy_tokenizer.eos_token_id,
+            early_stopping=True,
+            use_cache=True,
+            return_dict_in_generate=True
+        )
+
+        response = query_response[:, context_length:]
+
+        #save to json
+
+        for j in range(len(batch)):
+            data.append({
+                "prompt": batch["instruction"][j],
+                "answer": response[j]})
+
+    #Run evaluation
+    eval_dir = args.eval_dir   
+    json.dump(data, open(f"{eval_dir}/eval.json", "w"))
+
+    #unload models
+    del policy
+

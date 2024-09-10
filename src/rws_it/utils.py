@@ -19,5 +19,6 @@ def truncate_response(args, tokenizer, responses):
     trunc_idxs = first_true_indices(responses == tokenizer.eos_token_id).unsqueeze(-1)
     new_size = [1] * (len(responses.size()) - 1) + [args.task.response_length]
     idxs = t.arange(args.task.response_length, device=responses.device).view(*new_size)
+
     postprocessed_responses = t.masked_fill(responses, idxs > trunc_idxs, tokenizer.pad_token_id)
     return postprocessed_responses
