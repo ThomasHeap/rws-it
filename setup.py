@@ -18,5 +18,6 @@ setup(
         "tensorboard>=2.6.0",
         "omegaconf>=2.1.0",
         "tqdm>=4.62.0",
+        "alpaca-eval"
     ],
 )

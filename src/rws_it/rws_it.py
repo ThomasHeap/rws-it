@@ -18,7 +18,7 @@ class RWSIT:
         log_wks = []
         log_policy_y_ks = []
 
-        for _ in range(self.config.num_samples):
+        for _ in range(self.config.rws_it.num_samples):
             query = batch['prompt_policy_input_ids']
             context_length = query.shape[1]
             rm_query = batch['prompt_reward_input_ids']
@@ -30,7 +30,7 @@ class RWSIT:
             policy_logprob = self._compute_policy_logprob(query_response, context_length, response)
             reward_scores = self._compute_reward_scores(rm_query, response)
 
-            log_w_k = ref_logprob - policy_logprob + self.config.beta * reward_scores
+            log_w_k = ref_logprob - policy_logprob + self.config.rws_it.beta * reward_scores
             log_w_k = log_w_k.detach()
             
             log_wks.append(log_w_k)
@@ -40,7 +40,7 @@ class RWSIT:
         log_policy_y_ks = torch.stack(log_policy_y_ks)
 
         loss = ((log_wks.exp() / log_wks.exp().sum(0) - 1/log_wks.shape[0]) * log_policy_y_ks).sum()
-        return loss, [log_wks, log_policy_y_ks]
+        return loss, {}
 
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(

@@ -40,8 +40,8 @@ class REBEL:
             context_length = query.shape[1]
 
             with torch.no_grad():
-                query_response = self._generate_response(query, context_length)
-                response = query_response.sequences[:, context_length:]
+                query_response = self._generate_response(query, context_length).sequences
+                response = query_response[:, context_length:]
                 
                 logprob = self._compute_logprob(self.policy, query_response, context_length, response)
                 ref_logprob = self._compute_logprob(self.reference_model, query_response, context_length, response)
@@ -51,7 +51,7 @@ class REBEL:
                 
                 score = self._compute_reward_score(rm_query, postprocessed_response)
 
-            query_responses.append(query_response.sequences)
+            query_responses.append(query_response)
             responses.append(response)
             postprocessed_responses.append(postprocessed_response)
             logprobs.append(logprob)
@@ -138,7 +138,7 @@ class REBEL:
         
         return scores
 
-    def train_step(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         rollouts = self.collect_rollouts(batch)
         loss = self.compute_rebel_loss(rollouts)
         

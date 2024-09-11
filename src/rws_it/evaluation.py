@@ -1,12 +1,13 @@
 import torch
 from typing import Dict, List, Any
 from tqdm import tqdm
-from transformers import PreTrainedModel, PreTrainedTokenizer, AutoModelForSequenceClassification, AutoTokenizer
+from transformers import PreTrainedModel, PreTrainedTokenizer, AutoModel, AutoTokenizer, AutoModelForSequenceClassification
 from datasets import Dataset
 import numpy as np
 from torch.utils.data import DataLoader
 import json
 from pathlib import Path
+#from .reward_model import RewardModel
 
 class Evaluator:
     def __init__(self, config: Dict[str, Any], policy_model: PreTrainedModel, policy_tokenizer: PreTrainedTokenizer):
@@ -19,25 +20,28 @@ class Evaluator:
         self.reward_model = AutoModelForSequenceClassification.from_pretrained(config['gold_reward_model_id']).to(self.device)
         self.reward_tokenizer = AutoTokenizer.from_pretrained(config['gold_reward_model_id'])
 
-    def evaluate(self, eval_dataset: Dataset) -> Dict[str, float]:
+    def evaluate(self, eval_dataloader: DataLoader) -> Dict[str, float]:
         self.policy_model.eval()
         self.reward_model.eval()
         
         all_scores = []
         all_generated_texts = []
 
-        dataloader = DataLoader(eval_dataset, batch_size=self.config['eval_batch_size'], collate_fn=self.collate_fn)
+        dataloader = eval_dataloader
 
         with torch.no_grad():
             for batch in tqdm(dataloader, desc="Evaluating"):
-                input_ids = batch['input_ids'].to(self.device)
-                attention_mask = batch['attention_mask'].to(self.device)
+                print(batch.keys())
+                input_ids = batch['prompt_policy_input_ids'].to(self.device)
+                attention_mask = batch['prompt_policy_attention_mask'].to(self.device)
 
                 generated_ids = self.policy_model.generate(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
-                    max_length=self.config['max_length'],
-                    num_beams=self.config['num_beams'],
+                    max_length=self.config['eval_max_length'],
+                    num_beams=self.config['eval_num_beams'],
+                    top_k=self.config['eval_top_k'],
+                    top_p=self.config['eval_top_p'],
                     repetition_penalty=self.config['repetition_penalty'],
                     length_penalty=self.config['length_penalty'],
                     early_stopping=True

@@ -13,3 +13,9 @@ dpo:
 # Override any base settings if needed
 batch_size: 2
 learning_rate: 5e-6
+
+
+# Dataset Settings
+dataset_config: "alpaca_human_preference"
+train_split: 'preference'
+val_split_size: 0.1

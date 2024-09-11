@@ -28,10 +28,10 @@ class DPO:
         loss, chosen_rewards, rejected_rewards = self._dpo_loss(
             policy_chosen_logps, policy_rejected_logps,
             ref_chosen_logps, ref_rejected_logps,
-            self.config.beta
+            self.config.dpo.beta
         )
 
-        return loss, chosen_rewards, rejected_rewards
+        return loss, {'chosen_rewards': chosen_rewards.mean(), 'rejected_rewards': rejected_rewards.mean()}
 
     def _pad_to_length(self, tensor: torch.Tensor, length: int) -> torch.Tensor:
         return torch.nn.functional.pad(

@@ -8,12 +8,15 @@ cache_dir: "../cache"
 # Model Settings
 policy_model_id: "tlc4418/pythia_1.4b_sft_policy"
 reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
-gold_reward_model_id: "tatsu-lab/alpaca-farm-reward-model-human-wdiff"
+gold_reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
 
 # Data Settings
 dataset_name: "tatsu-lab/alpaca_farm"
 dataset_config: "alpaca_instructions"
-max_length: 1024
+train_split: 'sft'
+val_split: 'val'
+val_split_size: 0
+max_length: 256
 response_length: 256
 
 # Training Settings
@@ -39,19 +42,28 @@ scheduler:
   name: "cosine"
   num_cycles: 1
 
+# Training Generation Settings
+num_beams: 1
+temperature: 0.7
+top_k: 0
+top_p: 1.0
+repetition_penalty: 1.2
+length_penalty: 1.0
+
 # Evaluation Settings
-eval_batch_size: 16
+eval_batch_size: 4
 eval_steps: 500
 save_steps: 1000
 log_steps: 100
 
-# Generation Settings
-num_beams: 4
-temperature: 0.7
-top_k: 50
-top_p: 0.95
-repetition_penalty: 1.2
-length_penalty: 1.0
+# Evaluation Generation Settings
+eval_num_beams: 2
+eval_temperature: 0.7
+eval_top_k: 50
+eval_top_p: 25
+eval_repetition_penalty: 1.2
+eval_length_penalty: 1.0
+eval_max_length: 512
 
 # LoRA Settings
 lora:

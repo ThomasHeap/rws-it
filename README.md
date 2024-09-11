@@ -20,7 +20,7 @@
 
 2. Run the training script:
    ```
-   train-instruction configs/rws_it_config.yaml
+   python train.py configs/rws_it.yaml
    ```
 
    Replace `rws_it.yaml` with the appropriate config file for your chosen method.
