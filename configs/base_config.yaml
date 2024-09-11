@@ -1,0 +1,104 @@
+# Base Configuration
+
+# General Settings
+seed: 42
+output_dir: "outputs/${method}"
+cache_dir: "../cache"
+
+# Model Settings
+policy_model_id: "tlc4418/pythia_1.4b_sft_policy"
+reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
+gold_reward_model_id: "tatsu-lab/alpaca-farm-reward-model-human-wdiff"
+
+# Data Settings
+dataset_name: "tatsu-lab/alpaca_farm"
+dataset_config: "alpaca_instructions"
+max_length: 1024
+response_length: 256
+
+# Training Settings
+num_epochs: 3
+batch_size: 8
+gradient_accumulation_steps: 4
+learning_rate: 1e-5
+weight_decay: 0.01
+warmup_steps: 100
+max_grad_norm: 1.0
+fp16: true
+bf16: false
+
+# Optimizer Settings
+optimizer:
+  name: "adamw"
+  beta1: 0.9
+  beta2: 0.999
+  eps: 1e-8
+
+# Scheduler Settings
+scheduler:
+  name: "cosine"
+  num_cycles: 1
+
+# Evaluation Settings
+eval_batch_size: 16
+eval_steps: 500
+save_steps: 1000
+log_steps: 100
+
+# Generation Settings
+num_beams: 4
+temperature: 0.7
+top_k: 50
+top_p: 0.95
+repetition_penalty: 1.2
+length_penalty: 1.0
+
+# LoRA Settings
+lora:
+  r: 8
+  alpha: 32
+  dropout: 0.05
+  target_modules: ["query_key_value", "xxx"]
+
+# Wandb Settings
+wandb:
+  use_wandb: false
+  project: "instruction_tuning"
+  entity: "your_entity"
+  run_name: "${method}_run"
+  log_model: "all"
+
+# TensorBoard Settings
+tensorboard:
+  use_tensorboard: true
+  log_dir: "logs/tensorboard/${method}"
+
+# Tokenizer Settings
+tokenizer:
+  padding_side: "left"
+  truncation_side: "right"
+  pad_token_as_eos_token: true
+
+# Hardware Settings
+use_gpu: true
+num_gpus: 1
+mixed_precision: "fp16"
+
+# Logging and Checkpointing
+logging_first_step: true
+logging_steps: 100
+save_total_limit: 5
+save_strategy: "steps"
+evaluation_strategy: "steps"
+
+# Task-specific Settings
+task:
+  penalty_reward_value: -4
+  query_length: 1024
+  response_length: 256
+
+# Reward Settings
+reward:
+  use_adaptive_kl: false
+  kl_coef: 0.05
+  rebel_epochs: 20

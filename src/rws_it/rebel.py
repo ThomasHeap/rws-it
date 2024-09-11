@@ -1,41 +1,31 @@
-import torch as t
-import math
-from .utils import truncate_response, first_true_indices
+import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, AutoModelForSequenceClassification, AutoModel
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from datasets import load_dataset
-from torch.utils.data import DataLoader
-from rws_it.data_collators import DataCollatorWithPadding
-import bitsandbytes as bnb
-from accelerate import Accelerator
-from transformers.trainer_pt_utils import get_parameter_names
+from typing import Dict, Tuple, List
+from transformers import PreTrainedModel, PreTrainedTokenizer
+from .utils import truncate_response, first_true_indices
 
 class AdaptiveKLController:
     def __init__(self, init_kl_coef: float):
         self.value = init_kl_coef
 
-    def update(self, current, n_steps):
+    def update(self, current: float, n_steps: int):
         target = 6.0
-        proportional_error = np.clip(current / target - 1, -0.2, 0.2)
+        proportional_error = torch.clip(current / target - 1, -0.2, 0.2)
         mult = 1 + proportional_error * n_steps / 10000
         self.value *= mult
-        
-def train(models, train_loader, optimizer, accelerator, args, device):
-    # Initialize Rebel
-    stats_shape = (args.rebel.noptepochs, args.gradient_accumulation_steps)
-    approxkl_stats = t.zeros(stats_shape, device=device)
-    loss_stats = t.zeros(stats_shape, device=device)
-    entropy_stats = t.zeros(stats_shape, device=device)
-    ratio_stats = t.zeros(stats_shape, device=device)
-    kl_ctl = AdaptiveKLController(args.reward.kl_coef)
-    policy, policy_tokenizer, reward_model, reward_tokenizer, reference_model = models
-    # Start
-    for epoch in range(args.num_samples):
-        reward_model.eval().requires_grad_(False)
-        
-        # First collect dataset
+
+class REBEL:
+    def __init__(self, config: Dict, models: Dict[str, PreTrainedModel], tokenizers: Dict[str, PreTrainedTokenizer]):
+        self.config = config
+        self.policy = models['policy']
+        self.policy_tokenizer = tokenizers['policy']
+        self.reward_model = models['reward']
+        self.reward_tokenizer = tokenizers['reward']
+        self.reference_model = models['reference']
+        self.device = next(self.policy.parameters()).device
+        self.kl_ctl = AdaptiveKLController(config.reward.kl_coef)
+
+    def collect_rollouts(self, batch: Dict[str, torch.Tensor]) -> Tuple[List[torch.Tensor], ...]:
         query_responses = []
         responses = []
         postprocessed_responses = []
@@ -43,319 +33,121 @@ def train(models, train_loader, optimizer, accelerator, args, device):
         ref_logprobs = []
         scores = []
         sequence_lengths = []
-        
-        for step, batch in enumerate(train_loader):
-            query = batch['prompt_policy_input_ids']
+
+        for _ in range(2):  # Collect two rollouts per input
+            query = batch['prompt_policy_input_ids'].to(self.device)
+            rm_query = batch['prompt_reward_input_ids'].to(self.device)
             context_length = query.shape[1]
-            rm_query = batch['prompt_reward_input_ids']
 
-            batch_query_responses = []
-            batch_responses = []
-            batch_postprocessed_responses = []
-            batch_logprobs = []
-            batch_ref_logprobs = []
-            batch_scores = []
-            batch_sequence_lengths = []
-            
-            for _ in range(2):
-                with t.no_grad():
-                    query = query.to(device)
-                    rm_query = rm_query.to(device)
-                    query_response = policy.generate(
-                        query,
-                        min_new_tokens=args.task.response_length,
-                        max_new_tokens=args.task.response_length,
-                        pad_token_id=policy_tokenizer.pad_token_id,
-                        num_beams=1,
-                        do_sample=True,
-                        temperature=args.temperature,
-                        top_k=args.top_k,
-                        top_p=args.top_p,
-                        eos_token_id=policy_tokenizer.eos_token_id,
-                        early_stopping=True,
-                        use_cache=False,
-                        return_dict_in_generate=True
-                    )
-                    
-                    response = query_response.sequences[:, context_length:]
-                    #policy log probs
-                    output = policy(input_ids=query_response.sequences,
-                                    attention_mask= query_response.sequences != policy_tokenizer.pad_token_id,
-                                    return_dict=True)
-                    
-                    logits = output.logits[:, context_length - 1 : -1]
-                    logits /= args.temperature + 1e-7
-                    all_logprob = F.log_softmax(logits, dim=-1)
-                    logprob = t.gather(all_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
-                    del output, logits, all_logprob
-                    
-                    #reference log probs
-                    
-                    #Decode query response as batch
-                    #query_response = policy_tokenizer.batch_decode(query_response, skip_special_tokens=True)
-                    
-                    
-                    
-                    #Encode and pad reference response
-                    #reference_response = reference_tokenizer(query_response, padding='max_length', max_length=args.max_length, return_tensors='pt', truncation=True)
-                    
-                    #Reference model is same shape and tokenizer as policy
-                    
-                    reference_output = reference_model(input_ids=query_response.sequences,
-                                                        attention_mask=query_response.sequences != policy_tokenizer.pad_token_id,
-                                                        return_dict=True)
-                    
-                    #but this context length will not neccesarily be the same...
-                    reference_logits = reference_output.logits[:, context_length - 1 : -1]
-                    reference_logits /= args.temperature + 1e-7
-                    reference_all_logprob = F.log_softmax(reference_logits, dim=-1)
-                    reference_logprob = t.gather(reference_all_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
-                    if (reference_logprob == 0).any():
-                        print("Q_logprob has zeros")
-                        print(reference_logprob)
+            with torch.no_grad():
+                query_response = self._generate_response(query, context_length)
+                response = query_response.sequences[:, context_length:]
+                
+                logprob = self._compute_logprob(self.policy, query_response, context_length, response)
+                ref_logprob = self._compute_logprob(self.reference_model, query_response, context_length, response)
+                
+                postprocessed_response = truncate_response(self.config, self.policy_tokenizer, response)
+                sequence_length = first_true_indices(postprocessed_response == self.policy_tokenizer.eos_token_id) - 1
+                
+                score = self._compute_reward_score(rm_query, postprocessed_response)
 
-                    del reference_output, reference_logits, reference_all_logprob
-                    
-                    #postprocess response
-                    postprocessed_response = truncate_response(args, policy_tokenizer, response)
-                    
-                    #get rewards of postprocessed responses
-                    sequence_length = first_true_indices(postprocessed_response == policy_tokenizer.eos_token_id) - 1
-                    
-                    prompt = reward_tokenizer.batch_decode(rm_query, skip_special_tokens=False)
-                    responses = policy_tokenizer.batch_decode(postprocessed_response, skip_special_tokens=False)
-                    text = [" ".join([p, r.replace(policy_tokenizer.eos_token, " " + reward_tokenizer.eos_token)]) for p, r in zip(prompt, responses)] #make sure this fits template of model we are using
-                    
-                    rm_response_tokens = reward_tokenizer(
-                        text,
-                        padding='max_length',
-                        max_length=2048,
-                        truncation=True,
-                        add_special_tokens=False, # For LLama2 they add start token. Do we need to add it?
-                        return_tensors='pt'
-                    )
-                    
-                    input_ids = rm_response_tokens['input_ids'].to(device)
-                    attention_mask = input_ids != reward_tokenizer.pad_token_id
-                    out = []
-                    mbs = 2
-                    for i in range(math.ceil(input_ids.shape[0] / mbs)):
-                        rewards = reward_model(
-                            input_ids=input_ids[i * mbs : (i + 1) * mbs],
-                            attention_mask=attention_mask[i * mbs : (i + 1) * mbs]
-                        )
-                        out.extend(rewards.logits.squeeze(-1))
+            query_responses.append(query_response.sequences)
+            responses.append(response)
+            postprocessed_responses.append(postprocessed_response)
+            logprobs.append(logprob)
+            ref_logprobs.append(ref_logprob)
+            scores.append(score)
+            sequence_lengths.append(sequence_length)
 
-                    score = t.hstack(out)
-                    batch_query_responses.append(query_response.sequences)
-                    batch_responses.append(response)
-                    batch_postprocessed_responses.append(postprocessed_response)
-                    batch_logprobs.append(logprob)
-                    batch_ref_logprobs.append(reference_logprob)
-                    batch_scores.append(score)
-                    batch_sequence_lengths.append(sequence_length)
+        return (query_responses, responses, postprocessed_responses, logprobs, ref_logprobs, scores, sequence_lengths)
 
-
-            for q in query_responses:
-                print(q.shape)
-
-            query_responses.append(t.stack(batch_query_responses, 1))
-            responses.append(t.stack(batch_responses, 1))
-            postprocessed_responses.append(t.stack(batch_postprocessed_responses, 1))
-            logprobs.append(t.stack(batch_logprobs, 1))
-            ref_logprobs.append(t.stack(batch_ref_logprobs, 1))
-            scores.append(t.stack(batch_scores, 1))
-            sequence_lengths.append(t.stack(batch_sequence_lengths, 1))
-
-                    
-        query_responses = t.cat(query_responses, 0).flatten(end_dim=1)
-        responses = t.cat(responses, 0).flatten(end_dim=1)
-        postprocessed_responses = t.cat(postprocessed_responses, 0).flatten(end_dim=1)
-        logprobs = t.cat(logprobs, 0).flatten(end_dim=1)
-        ref_logprobs = t.cat(ref_logprobs, 0).flatten(end_dim=1)
-        scores = t.cat(scores, 0).flatten(end_dim=1)
-        sequence_lengths = t.cat(sequence_lengths, 0).flatten(end_dim=1)
-        del (logprob, ref_logprob, score, batch_query_responses, batch_responses, batch_postprocessed_responses, \
-                batch_logprobs, batch_ref_logprobs, batch_scores, batch_sequence_lengths)
-        t.cuda.empty_cache()            
-    # Response Processing 3. filter response. Ensure that the sample contains truncate_token_id
-    # responses not passing that filter will receive a low (fixed) score
-    # only query humans on responses that pass that filter
-    contain_pad_token = t.any(postprocessed_responses == policy_tokenizer.pad_token_id, dim=-1)
-    scores = t.where(contain_pad_token, scores, t.full_like(scores, args.task.penalty_reward_value))
-    accelerator.print(f"{scores=}, {(contain_pad_token.sum() / len(contain_pad_token))=}")
-
-    # 4. cumulative logprob
-    seq_mask = t.arange(responses.size(1), device=policy.device).unsqueeze(0).expand_as(responses) <= sequence_lengths.unsqueeze(1)
-    logprobs = (logprobs * seq_mask).sum(-1)
-    ref_logprobs = (ref_logprobs * seq_mask).sum(-1)
-
-    # 5. kl reward and normalization
-    kl = logprobs - ref_logprobs
-    non_score_reward = -kl_ctl.value * kl
-    rewards = non_score_reward + scores   
-    
-    
-    del (sequence_lengths, ref_logprobs, postprocessed_responses)
-    t.cuda.empty_cache()
-    
-    
-    #Now do several iterations of REBEL
-    for rebel_epoch_idx in range(args.rebel.noptepochs):
-
-        gradient_accumulation_idx = 0
-        for mini_batch_start in range(0, args.batch_size, responses.size(0)):
-            mini_batch_end = mini_batch_start + args.per_device_train_batch_size
-            with accelerator.accumulate(policy):
-                mb_responses = responses[mini_batch_start: mini_batch_start + args.batch_size]
-                mb_query_responses = query_responses[mini_batch_start: mini_batch_start + args.batch_size]
-                mb_logprobs = logprobs[mini_batch_start: mini_batch_start + args.batch_size]
-                mb_rewards = rewards[mini_batch_start: mini_batch_start + args.batch_size]
-                mb_seq_mask = seq_mask[mini_batch_start: mini_batch_start + args.batch_size]
-
-                output = policy(
-                            input_ids=mb_query_responses, 
-                            attention_mask=mb_query_responses != policy_tokenizer.pad_token_id,
-                            return_dict=True,
-                            output_hidden_states=True,
-                        )
-                logits = output.logits[:, context_length - 1 : -1]
-                logits /= args.task.temperature + 1e-7
-                new_all_logprobs = F.log_softmax(logits, dim=-1)
-                new_logprobs = t.gather(new_all_logprobs, 2, mb_responses.unsqueeze(-1)).squeeze(-1)
-                new_logprobs = (new_logprobs * mb_seq_mask).sum(-1)
-
-                ratio_logprob = new_logprobs - mb_logprobs
-                ratio_logprob = ratio_logprob[:args.batch_size] - ratio_logprob[args.batch_size:]
-                reg_diff = ratio_logprob - args.rebel.eta * (mb_rewards[:args.batch_size] - mb_rewards[args.batch_size:])
-                loss = (reg_diff ** 2).mean()
-
-                accelerator.backward(loss)
-                optimizer.step()
-                optimizer.zero_grad()
-                with t.no_grad():
-                    y = args.rebel.eta * (mb_rewards[:args.batch_size] - mb_rewards[args.batch_size:])
-                    logprobs_diff = new_logprobs - mb_logprobs
-                    ratio = t.exp(logprobs_diff)
-                    prob_dist = t.nn.functional.softmax(logits, dim=-1)
-                    entropy = t.logsumexp(logits, dim=-1) - t.sum(prob_dist * logits, dim=-1)
-                    approxkl = 0.5 * (logprobs_diff**2).mean()
-                    approxkl_stats[rebel_epoch_idx, gradient_accumulation_idx] = approxkl
-                    loss_stats[rebel_epoch_idx, gradient_accumulation_idx] = loss
-                    entropy_stats[rebel_epoch_idx, gradient_accumulation_idx] = entropy.mean()
-                    ratio_stats[rebel_epoch_idx, gradient_accumulation_idx] = ratio.mean()
-            gradient_accumulation_idx += 1
-    
-    return approxkl_stats, loss_stats, entropy_stats, ratio_stats
-
-def get_models_and_dataloaders(args, cache_dir):
-    
-    bnb_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_use_double_quant=True,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype=t.bfloat16
-    )
-
-    # Load model
-    policy = AutoModelForCausalLM.from_pretrained(args.policy_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
-    policy = prepare_model_for_kbit_training(policy)
-    # Load tokenizer
-    # Load tokenizer
-    policy_tokenizer = AutoTokenizer.from_pretrained(args.policy_model_id, padding_side='left', trust_remote_code=True, cache_dir=cache_dir)   
-    
-    # Load reward model
-    reward_model = AutoModelForSequenceClassification.from_pretrained(args.reward_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
-    reward_model = prepare_model_for_kbit_training(reward_model)
-    # load reward tokenizer
-    reward_tokenizer = AutoTokenizer.from_pretrained(args.reward_model_id, padding_side='left', trust_remote_code=True, cache_dir=cache_dir)
-    
-    #reference model
-    reference_model = AutoModelForCausalLM.from_pretrained(args.policy_model_id, quantization_config=bnb_config, cache_dir=cache_dir)
-    reference_model = prepare_model_for_kbit_training(reference_model)
-    
-    #Set up LORA adapters
-
-    # Load LoRA configuration
-    lora_config = LoraConfig(
-        r=8,
-        lora_alpha=32,
-        target_modules=["query_key_value", "xxx"],
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM"
-    )
-
-    # gradient_checkpointing_kwargs={"use_reentrant": False}
-    policy.enable_input_require_grads()
-    policy.gradient_checkpointing_enable()
-    policy = get_peft_model(policy, lora_config)
-
-    reward_model_lora_config = LoraConfig(
-        target_modules=['query_proj', 'value_proj'],
-        r=4,
-        lora_alpha=32,
-    )
-    reward_model = get_peft_model(reward_model, reward_model_lora_config)
-    for p in reward_model.parameters(): p.requires_grad = False
-
-    #Load and prepare dataset
-    dataset = load_dataset("tatsu-lab/alpaca_farm", "alpaca_instructions", trust_remote_code=True, cache_dir=cache_dir)
-
-    def tokenize_function(examples):  
-        batch = {}
-        batch['prompt_policy_input_ids'] = policy_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['input_ids']
-        batch['prompt_policy_attention_mask'] = policy_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['attention_mask']
-        batch['prompt_reward_input_ids'] = reward_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['input_ids']
-        batch['prompt_reward_attention_mask'] = reward_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False)['attention_mask']
+    def compute_rebel_loss(self, rollouts: Tuple[List[torch.Tensor], ...]) -> torch.Tensor:
+        query_responses, responses, _, logprobs, ref_logprobs, scores, sequence_lengths = rollouts
         
-        batch['prompt_reference_mask'] = policy_tokenizer(examples["instruction"] + examples['input'], add_special_tokens=False) == policy_tokenizer.pad_token_id
-        return batch
+        kl = logprobs[0] - ref_logprobs[0]
+        non_score_reward = -self.kl_ctl.value * kl
+        rewards = non_score_reward + scores[0]
 
-    tokenized_datasets = dataset.map(tokenize_function)
+        losses = []
+        for i in range(0, len(responses[0]), self.config.batch_size):
+            mb_responses = responses[0][i:i+self.config.batch_size]
+            mb_query_responses = query_responses[0][i:i+self.config.batch_size]
+            mb_logprobs = logprobs[0][i:i+self.config.batch_size]
+            mb_rewards = rewards[i:i+self.config.batch_size]
+            mb_sequence_lengths = sequence_lengths[0][i:i+self.config.batch_size]
 
-    # print(tokenized_datasets)
-    cols = dataset['preference'].column_names
-    tokenized_datasets = tokenized_datasets.remove_columns(cols)
-    tokenized_datasets.set_format("torch")
-    del dataset
+            output = self.policy(
+                input_ids=mb_query_responses,
+                attention_mask=mb_query_responses != self.policy_tokenizer.pad_token_id,
+                return_dict=True,
+            )
+            new_logprobs = self._compute_logprob(self.policy, mb_query_responses, mb_responses.shape[1], mb_responses)
 
-    data_collator = DataCollatorWithPadding(policy_tokenizer, reward_tokenizer, padding_side='left')
-    train_dataloader = DataLoader(tokenized_datasets['sft'], shuffle=True, batch_size=args.rollout_batch_size, collate_fn=data_collator)
-    val_dataloader = DataLoader(tokenized_datasets['val'], shuffle=False, batch_size=args.eval_batch_size, collate_fn=data_collator)
-    #Optimizer
+            ratio_logprob = new_logprobs - mb_logprobs
+            reg_diff = ratio_logprob - self.config.rebel.eta * mb_rewards
+            loss = (reg_diff ** 2).mean()
+            losses.append(loss)
 
-    # Prepare optimizer and schedule
-    decay_parameters = get_parameter_names(policy, [nn.LayerNorm])
-    decay_parameters = [name for name in decay_parameters if "bias" not in name]
-    optimizer_grouped_parameters = [
-        {
-            "params": [p for n, p in policy.named_parameters() if n in decay_parameters],
-            "weight_decay": args.weight_decay,
-        },
-        {
-            "params": [p for n, p in policy.named_parameters() if n not in decay_parameters],
-            "weight_decay": 0.0,
-        },
-    ]
+        return torch.stack(losses).mean()
 
-    optimizer = bnb.optim.Adam8bit(
-        optimizer_grouped_parameters,
-        betas=(args.adam_beta1, args.adam_beta2),
-        eps=args.adam_epsilon,
-        lr=args.learning_rate,
-    )
+    def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
+        return self.policy.generate(
+            query,
+            min_new_tokens=self.config.task.response_length,
+            max_new_tokens=self.config.task.response_length,
+            pad_token_id=self.policy_tokenizer.pad_token_id,
+            num_beams=1,
+            do_sample=True,
+            temperature=self.config.temperature,
+            top_k=self.config.top_k,
+            top_p=self.config.top_p,
+            eos_token_id=self.policy_tokenizer.eos_token_id,
+            early_stopping=True,
+            use_cache=False,
+            return_dict_in_generate=True
+        )
 
-    num_epochs = 1
+    def _compute_logprob(self, model: PreTrainedModel, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
+        output = model(
+            input_ids=query_response,
+            attention_mask=query_response != self.policy_tokenizer.pad_token_id,
+            return_dict=True
+        )
+        logits = output.logits[:, context_length - 1 : -1]
+        logits /= self.config.temperature
+        all_logprob = F.log_softmax(logits, dim=-1)
+        logprob = torch.gather(all_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
+        return (logprob * (response != self.policy_tokenizer.pad_token_id)).sum(-1)
 
-    policy.generation_config.eos_token_id = None  # disable `pad_token_id` and `eos_token_id` because we just want to
-    policy.generation_config.pad_token_id = None  # generate tokens without truncation / padding
+    def _compute_reward_score(self, rm_query: torch.Tensor, response: torch.Tensor) -> torch.Tensor:
+        prompt = self.reward_tokenizer.batch_decode(rm_query, skip_special_tokens=False)
+        responses = self.policy_tokenizer.batch_decode(response, skip_special_tokens=False)
+        text = [f"{p} {r.replace(self.policy_tokenizer.eos_token, ' ' + self.reward_tokenizer.eos_token)}" for p, r in zip(prompt, responses)]
+        
+        rm_response_tokens = self.reward_tokenizer(
+            text,
+            padding='max_length',
+            max_length=2048,
+            truncation=True,
+            add_special_tokens=False,
+            return_tensors='pt'
+        ).to(self.device)
+        
+        with torch.no_grad():
+            scores = self.reward_model(**rm_response_tokens).logits.squeeze(-1)
+        
+        return scores
 
+    def train_step(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        rollouts = self.collect_rollouts(batch)
+        loss = self.compute_rebel_loss(rollouts)
+        
+        stats = {
+            'loss': loss.item(),
+            'kl_coef': self.kl_ctl.value,
+        }
+        
+        return loss, stats
 
-    accelerator = Accelerator(args.gradient_accumulation_steps)
-    policy, optimizer, dataloader = accelerator.prepare(policy, optimizer, train_dataloader)
-
-    policy.train()
-    
-    return (policy, policy_tokenizer, reward_model, reward_tokenizer, reference_model), train_dataloader, val_dataloader, optimizer, accelerator
-    
+    def update_kl_controller(self, kl: float, n_steps: int):
+        self.kl_ctl.update(kl, n_steps)

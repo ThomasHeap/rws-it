@@ -1,4 +1,5 @@
-from setuptools import setup, find_packages
+from setuptools import setup
+
 
 setup(
     name = "rws_it",
@@ -9,10 +10,13 @@ setup(
     package_dir={'':'src'},
     python_requires='>=3.9.0',
     install_requires=[
-        "torch>=2.0.0",
+        "torch>=1.9.0",
+        "transformers>=4.10.0",
+        "datasets>=1.11.0",
+        "accelerate>=0.5.1",
+        "wandb>=0.12.0",
+        "tensorboard>=2.6.0",
+        "omegaconf>=2.1.0",
+        "tqdm>=4.62.0",
     ],
-    extras_requires=[
-    ],
-    include_package_data = True,
-    platforms = "any",
 )
