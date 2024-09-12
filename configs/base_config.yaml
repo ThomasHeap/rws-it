@@ -51,10 +51,12 @@ repetition_penalty: 1.2
 length_penalty: 1.0
 
 # Evaluation Settings
+eval: False
 eval_batch_size: 4
 eval_steps: 500
 save_steps: 1000
 log_steps: 100
+eval_dir: "outputs/${method}/eval"
 
 # Evaluation Generation Settings
 eval_num_beams: 2

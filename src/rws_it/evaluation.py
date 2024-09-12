@@ -31,7 +31,6 @@ class Evaluator:
 
         with torch.no_grad():
             for batch in tqdm(dataloader, desc="Evaluating"):
-                print(batch.keys())
                 input_ids = batch['prompt_policy_input_ids'].to(self.device)
                 attention_mask = batch['prompt_policy_attention_mask'].to(self.device)
 
