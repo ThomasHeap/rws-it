@@ -6,9 +6,58 @@ from transformers import set_seed, get_linear_schedule_with_warmup
 from datasets import load_dataset
 from torch.utils.data import DataLoader
 from accelerate import Accelerator
-from rws_it import get_models, get_tokenized_datasets, DataCollatorWithPadding, DPODataCollator, RWSIT, DPO, REBEL, Evaluator
+from rws_it import get_models, get_tokenized_datasets, prepare_dataloaders, DataCollatorWithPadding, DPODataCollator, RWSIT, DPO, REBEL, Evaluator
 import wandb
 from torch.utils.tensorboard import SummaryWriter
+from peft import PeftModel
+
+import sys
+import functools
+print = functools.partial(print, flush=True)
+
+
+def debug_info(accelerator, model, loss, step):
+    print(f"\nStep {step}:")
+    print(f"Loss: {loss.item():.4f}")
+    
+    # Unwrap the model if it's wrapped by accelerator
+    if hasattr(accelerator, "unwrap_model"):
+        model = accelerator.unwrap_model(model)
+    
+    # Function to get trainable parameters
+    def get_trainable_params(model):
+        if isinstance(model, PeftModel):
+            # For PEFT models, we need to look at the modules of the base model
+            return [(name, param) for name, param in model.named_parameters() if param.requires_grad]
+        else:
+            return [(name, param) for name, param in model.named_parameters() if param.requires_grad]
+    
+    trainable_params = get_trainable_params(model)
+    
+    # Check if gradients are being computed
+    has_grad = any(param.grad is not None for _, param in trainable_params)
+    print(f"Gradients are being computed: {has_grad}")
+    
+    if has_grad:
+        # Print gradient statistics for trainable parameters
+        for name, param in trainable_params:
+            if param.grad is not None:
+                grad_mean = param.grad.mean().item()
+                grad_std = param.grad.std().item()
+                print(f"{name} - Grad mean: {grad_mean:.4e}, Grad std: {grad_std:.4e}")
+            else:
+                print(f"{name} - No gradient")
+    
+    # Print a sample of trainable parameter values
+    for name, param in trainable_params:
+        param_mean = param.mean().item()
+        param_std = param.std().item()
+        print(f"{name} - Param mean: {param_mean:.4e}, Param std: {param_std:.4e}")
+    
+    # Print total number of trainable parameters
+    total_trainable_params = sum(p.numel() for _, p in trainable_params)
+    print(f"Total trainable parameters: {total_trainable_params}")
+
 
 def load_config(config_path):
     # Load the specified config file
@@ -73,16 +122,7 @@ def train(config):
     else:
         data_collator = DataCollatorWithPadding(policy_tokenizer, tokenizers.get('reward'), padding_side='left')
     
-    if config.val_split_size == 0:   
-        train_dataloader = DataLoader(tokenized_datasets[config.train_split], shuffle=True, batch_size=config.batch_size, collate_fn=data_collator)
-        eval_dataloader = DataLoader(tokenized_datasets[config.val_split], shuffle=False, batch_size=config.eval_batch_size, collate_fn=data_collator)
-    elif config.val_split_size > 0:
-        train_size = len(tokenized_datasets[config.train_split])
-        val_size = int(config.val_split_size * train_size)
-        train_size -= val_size
-        train_dataset, eval_dataset = torch.utils.data.random_split(tokenized_datasets[config.train_split], [train_size, val_size])
-        train_dataloader = DataLoader(train_dataset, shuffle=True, batch_size=config.batch_size, collate_fn=data_collator)
-        eval_dataloader = DataLoader(eval_dataset, shuffle=False, batch_size=config.eval_batch_size, collate_fn=data_collator)
+    train_dataloader, eval_dataloader = prepare_dataloaders(config, tokenized_datasets, data_collator)
         
         
 
@@ -132,6 +172,12 @@ def train(config):
             with accelerator.accumulate(policy_model):
                 loss, stats = method.compute_loss(batch)
                 accelerator.backward(loss)
+                
+                
+                if config.debug.enabled and step % config.debug.print_frequency == 0:
+                    debug_info(accelerator, policy_model, loss, global_step)
+                
+                
                 if accelerator.sync_gradients:
                     accelerator.clip_grad_norm_(policy_model.parameters(), config.max_grad_norm)
                 optimizer.step()
@@ -148,7 +194,7 @@ def train(config):
                     for key, value in stats.items():
                         writer.add_scalar(f"Stats/{key}", value, global_step)
 
-            if global_step % config.eval_steps == 0 and global_step > 0 and config.eval:
+            if global_step % config.eval_steps == 0 and config.eval:
                 eval_results = evaluator.evaluate(eval_dataloader)
                 accelerator.print(f"Evaluation results: {eval_results}")
                 policy_model.train()
@@ -162,7 +208,7 @@ def train(config):
                 accelerator.wait_for_everyone()
                 unwrapped_model = accelerator.unwrap_model(policy_model)
                 unwrapped_model.save_pretrained(
-                    f"{config.output_dir}/checkpoint-{global_step}",
+                    f"{config.output_dir}/checkpoint-{step}-{epoch}",
                     is_main_process=accelerator.is_main_process,
                     save_function=accelerator.save
                 )

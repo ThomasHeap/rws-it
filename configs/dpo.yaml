@@ -11,7 +11,7 @@ dpo:
   padding_side: "right"
 
 # Override any base settings if needed
-batch_size: 2
+batch_size: 4
 learning_rate: 5e-6
 
 

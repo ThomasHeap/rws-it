@@ -14,13 +14,13 @@ gold_reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
 dataset_name: "tatsu-lab/alpaca_farm"
 dataset_config: "alpaca_instructions"
 train_split: 'sft'
-val_split: 'val'
-val_split_size: 0
+val_split: null
+val_split_size: 0.1
 max_length: 256
 response_length: 256
 
 # Training Settings
-num_epochs: 3
+num_epochs: 1
 batch_size: 8
 gradient_accumulation_steps: 4
 learning_rate: 1e-5
@@ -51,11 +51,11 @@ repetition_penalty: 1.2
 length_penalty: 1.0
 
 # Evaluation Settings
-eval: False
+eval: True
 eval_batch_size: 4
-eval_steps: 500
+eval_steps: 1000
 save_steps: 1000
-log_steps: 100
+log_steps: 1
 eval_dir: "outputs/${method}/eval"
 
 # Evaluation Generation Settings
@@ -98,12 +98,6 @@ use_gpu: true
 num_gpus: 1
 mixed_precision: "fp16"
 
-# Logging and Checkpointing
-logging_first_step: true
-logging_steps: 100
-save_total_limit: 5
-save_strategy: "steps"
-evaluation_strategy: "steps"
 
 # Task-specific Settings
 task:
@@ -116,3 +110,9 @@ reward:
   use_adaptive_kl: false
   kl_coef: 0.05
   rebel_epochs: 20
+
+
+# Debugging Settings
+debug:
+  enabled: False
+  print_frequency: 10  # Print debug info every 10 steps

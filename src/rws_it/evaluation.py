@@ -16,10 +16,10 @@ class Evaluator:
         self.policy_tokenizer = policy_tokenizer
         self.device = next(policy_model.parameters()).device
         
-        # Load the gold standard reward model
         self.reward_model = AutoModelForSequenceClassification.from_pretrained(config['gold_reward_model_id']).to(self.device)
         self.reward_tokenizer = AutoTokenizer.from_pretrained(config['gold_reward_model_id'])
 
+    @torch.no_grad()
     def evaluate(self, eval_dataloader: DataLoader) -> Dict[str, float]:
         self.policy_model.eval()
         self.reward_model.eval()
@@ -27,45 +27,40 @@ class Evaluator:
         all_scores = []
         all_generated_texts = []
 
-        dataloader = eval_dataloader
+        for batch in tqdm(eval_dataloader, desc="Evaluating"):
+            input_ids = batch['prompt_policy_input_ids'].to(self.device)
+            attention_mask = batch['prompt_policy_attention_mask'].to(self.device)
 
-        with torch.no_grad():
-            for batch in tqdm(dataloader, desc="Evaluating"):
-                input_ids = batch['prompt_policy_input_ids'].to(self.device)
-                attention_mask = batch['prompt_policy_attention_mask'].to(self.device)
+            generated_ids = self.policy_model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_length=self.config['eval_max_length'],
+                num_beams=self.config['eval_num_beams'],
+                top_k=self.config['eval_top_k'],
+                top_p=self.config['eval_top_p'],
+                repetition_penalty=self.config['repetition_penalty'],
+                length_penalty=self.config['length_penalty'],
+                early_stopping=True
+            )
 
-                generated_ids = self.policy_model.generate(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    max_length=self.config['eval_max_length'],
-                    num_beams=self.config['eval_num_beams'],
-                    top_k=self.config['eval_top_k'],
-                    top_p=self.config['eval_top_p'],
-                    repetition_penalty=self.config['repetition_penalty'],
-                    length_penalty=self.config['length_penalty'],
-                    early_stopping=True
-                )
+            generated_texts = self.policy_tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
+            all_generated_texts.extend(generated_texts)
 
-                generated_texts = self.policy_tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
-                all_generated_texts.extend(generated_texts)
+            reward_inputs = self.reward_tokenizer(
+                generated_texts,
+                padding=True,
+                truncation=True,
+                return_tensors="pt"
+            ).to(self.device)
 
-                # Prepare inputs for the reward model
-                reward_inputs = self.reward_tokenizer(
-                    generated_texts,
-                    padding=True,
-                    truncation=True,
-                    return_tensors="pt"
-                ).to(self.device)
-
-                reward_scores = self.reward_model(**reward_inputs).logits.squeeze(-1)
-                all_scores.extend(reward_scores.cpu().tolist())
+            reward_scores = self.reward_model(**reward_inputs).logits.squeeze(-1)
+            all_scores.extend(reward_scores.cpu().tolist())
 
         average_score = np.mean(all_scores)
         results = {
             "average_reward_score": average_score,
         }
 
-        # Save generated texts and their scores
         self.save_generations(all_generated_texts, all_scores)
 
         return results

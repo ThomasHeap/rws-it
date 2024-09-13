@@ -93,8 +93,8 @@ class REBEL:
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(
             query,
-            min_new_tokens=self.config.task.response_length,
-            max_new_tokens=self.config.task.response_length,
+            min_new_tokens=self.config.response_length,
+            max_new_tokens=self.config.response_length,
             pad_token_id=self.policy_tokenizer.pad_token_id,
             num_beams=1,
             do_sample=True,

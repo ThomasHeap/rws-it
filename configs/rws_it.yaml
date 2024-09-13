@@ -11,8 +11,6 @@ rws_it:
   rollout_batch_size: 8
   use_adaptive_kl: false
   penalty_reward_value: -4
-  query_length: 1024
 
 # Override any base settings if needed
 batch_size: 4
-num_epochs: 5

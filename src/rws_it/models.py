@@ -33,14 +33,16 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
     policy = AutoModelForCausalLM.from_pretrained(
         config.policy_model_id, 
         quantization_config=bnb_config, 
-        cache_dir=config.cache_dir
+        cache_dir=config.cache_dir,
+        use_cache=False
     )
     policy = prepare_model_for_kbit_training(policy)
     policy_tokenizer = AutoTokenizer.from_pretrained(
         config.policy_model_id, 
         padding_side='left', 
         trust_remote_code=True, 
-        cache_dir=config.cache_dir
+        cache_dir=config.cache_dir,
+        use_cache=False
     )
 
     # Set up LoRA for policy model
@@ -91,7 +93,8 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
         reference_model = AutoModelForCausalLM.from_pretrained(
             config.policy_model_id, 
             quantization_config=bnb_config, 
-            cache_dir=config.cache_dir
+            cache_dir=config.cache_dir,
+            use_cache=False
         )
         reference_model = prepare_model_for_kbit_training(reference_model)
         models['reference'] = reference_model
