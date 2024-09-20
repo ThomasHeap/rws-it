@@ -10,6 +10,15 @@ policy_model_id: "tlc4418/pythia_1.4b_sft_policy"
 reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
 gold_reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
 
+# Reference Model Settings
+reference_model:
+  # Set to null to use the policy model as base for the reference model
+  model_id: null
+  # Number of shared layers between policy and reference model (if using policy model as base)
+  num_shared_layers: null
+  # Custom pattern for identifying shared layers (optional)
+  shared_layer_pattern: null
+
 # Data Settings
 dataset_name: "tatsu-lab/alpaca_farm"
 dataset_config: "alpaca_instructions"
@@ -98,7 +107,6 @@ use_gpu: true
 num_gpus: 1
 mixed_precision: "fp16"
 
-
 # Task-specific Settings
 task:
   penalty_reward_value: -4
@@ -110,7 +118,6 @@ reward:
   use_adaptive_kl: false
   kl_coef: 0.05
   rebel_epochs: 20
-
 
 # Debugging Settings
 debug:

@@ -7,13 +7,12 @@ method: "dpo"
 dpo:
   beta: 0.1
   reference_free: false
-  loss_type: "sigmoid"  # Options: "sigmoid", "hinge", "ipo"
+  loss_type: "sigmoid"  # Options: "sigmoid", "hinge", "ipo", "kto_pair", "bco_pair", "sppo_hard", "nca_pair", "robust"
   padding_side: "right"
 
 # Override any base settings if needed
 batch_size: 4
 learning_rate: 5e-6
-
 
 # Dataset Settings
 dataset_config: "alpaca_human_preference"
