@@ -4,3 +4,4 @@ from .rebel import *
 from .rws_it import *
 from .dpo import *
 from .models import *
+from .trainer import *

@@ -63,9 +63,11 @@ length_penalty: 1.0
 eval: True
 eval_batch_size: 4
 eval_steps: 1000
+eval_subsample_size: 1000
 save_steps: 1000
-log_steps: 1
+log_steps: 100
 eval_dir: "outputs/${method}/eval"
+eval_keep_gold_model_loaded: false
 
 # Evaluation Generation Settings
 eval_num_beams: 2

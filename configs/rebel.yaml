@@ -7,10 +7,8 @@ method: "rebel"
 rebel:
   noptepochs: 4
   eta: 0.2
-  rollout_batch_size: 2
+  rollout_batch_size: 8
   use_adaptive_kl: true
   kl_coef: 0.05
   penalty_reward_value: -4
 
-# Override any base settings if needed
-gradient_accumulation_steps: 4

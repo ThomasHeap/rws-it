@@ -85,15 +85,15 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
         config.policy_model_id, 
         quantization_config=bnb_config, 
         cache_dir=config.cache_dir,
-        use_cache=False
+        use_cache=False,  # Set use_cache to False for causal language models
+        device_map="auto"
     )
     policy = prepare_model_for_kbit_training(policy)
     policy_tokenizer = AutoTokenizer.from_pretrained(
         config.policy_model_id, 
         padding_side='left', 
         trust_remote_code=True, 
-        cache_dir=config.cache_dir,
-        use_cache=False
+        cache_dir=config.cache_dir
     )
 
     # Set up LoRA for policy model
@@ -117,7 +117,8 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
         reward_model = AutoModelForSequenceClassification.from_pretrained(
             config.reward_model_id, 
             quantization_config=bnb_config, 
-            cache_dir=config.cache_dir
+            cache_dir=config.cache_dir,
+            # use_cache is not applicable for DebertaV2ForSequenceClassification
         )
         reward_model = prepare_model_for_kbit_training(reward_model)
         reward_tokenizer = AutoTokenizer.from_pretrained(
@@ -147,7 +148,7 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
                 config.reference_model_id, 
                 quantization_config=bnb_config, 
                 cache_dir=config.cache_dir,
-                use_cache=True
+                use_cache=False,  # Set use_cache to False for causal language models
             )
             reference_model = prepare_model_for_kbit_training(reference_model)
         else:

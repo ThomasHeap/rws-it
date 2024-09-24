@@ -5,12 +5,11 @@ defaults:
 method: "rws_it"
 
 rws_it:
-  num_samples: 2
+  num_samples: 8
   beta: 0.1
   kl_coef: 0.05
-  rollout_batch_size: 8
   use_adaptive_kl: false
   penalty_reward_value: -4
 
 # Override any base settings if needed
-batch_size: 4
+batch_size: 8

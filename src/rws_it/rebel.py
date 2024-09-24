@@ -56,18 +56,18 @@ class REBEL:
         rewards = non_score_reward + scores
 
         # Compute loss for all samples at once
-        output = self.policy(
-            input_ids=query_responses,
-            attention_mask=query_responses != self.policy_tokenizer.pad_token_id,
-            return_dict=True,
-        )
         new_logprobs = self._compute_logprob(self.policy, query_responses, responses.shape[1], responses)
 
         ratio_logprob = new_logprobs - logprobs
         reg_diff = ratio_logprob - self.config.rebel.eta * rewards
         loss = (reg_diff ** 2).mean()
 
-        return loss
+        stats = {
+            'loss': loss.item(),
+            'kl_coef': self.kl_ctl.value,
+        }
+        
+        return loss, stats
 
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(
@@ -117,17 +117,17 @@ class REBEL:
         
         return scores
 
-    @torch.cuda.amp.autocast()
-    def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-        rollouts = self.collect_rollouts(batch)
-        loss = self.compute_rebel_loss(rollouts)
+    # @torch.cuda.amp.autocast()
+    # def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    #     rollouts = self.collect_rollouts(batch)
+    #     loss = self.compute_rebel_loss(rollouts)
 
-        stats = {
-            'loss': loss.item(),
-            'kl_coef': self.kl_ctl.value,
-        }
+    #     stats = {
+    #         'loss': loss.item(),
+    #         'kl_coef': self.kl_ctl.value,
+    #     }
 
-        return loss, stats
+    #     return loss, stats
 
     def update_kl_controller(self, kl: float, n_steps: int):
         self.kl_ctl.update(kl, n_steps)

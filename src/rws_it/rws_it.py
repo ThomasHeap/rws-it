@@ -21,7 +21,7 @@ class RWSIT:
         context_length = query.shape[1]
 
         # Generate responses for all samples at once
-        query_responses = self._generate_response(query.repeat(self.config.rws_it.num_samples, 1), context_length)
+        query_responses = self._generate_response(query.repeat(self.config.rws_it.num_samples, 1), context_length).sequences
         responses = query_responses[:, context_length:]
 
         with torch.no_grad():
@@ -61,7 +61,7 @@ class RWSIT:
             top_p=self.config.top_p,
             eos_token_id=self.policy_tokenizer.eos_token_id,
             early_stopping=True,
-            use_cache=True,  # Enable caching for faster generation
+            use_cache=False,  # Enable caching for faster generation
             return_dict_in_generate=True
         )
 
@@ -122,4 +122,4 @@ class RWSIT:
         ).to(self.device)
         
         reward_scores = self.reward_model(**rm_response_tokens).logits
-        return reward_scores
+        return reward_scores.squeeze(-1)

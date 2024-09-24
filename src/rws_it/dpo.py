@@ -45,8 +45,8 @@ class DPO:
         )
 
         stats = {
-            'chosen_rewards': chosen_rewards.mean(),
-            'rejected_rewards': rejected_rewards.mean(),
+            'chosen_rewards': chosen_rewards.mean().to('cpu').item(),
+            'rejected_rewards': rejected_rewards.mean().to('cpu').item(),
         }
 
         return loss, stats
