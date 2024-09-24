@@ -25,70 +25,49 @@ class REBEL:
         self.device = next(self.policy.parameters()).device
         self.kl_ctl = AdaptiveKLController(config.reward.kl_coef)
 
+    @torch.cuda.amp.autocast()  # Enable automatic mixed precision
     def collect_rollouts(self, batch: Dict[str, torch.Tensor]) -> Tuple[List[torch.Tensor], ...]:
-        query_responses = []
-        responses = []
-        postprocessed_responses = []
-        logprobs = []
-        ref_logprobs = []
-        scores = []
-        sequence_lengths = []
+        query = batch['prompt_policy_input_ids'].to(self.device)
+        rm_query = batch['prompt_reward_input_ids'].to(self.device)
+        context_length = query.shape[1]
 
-        for _ in range(2):  # Collect two rollouts per input
-            query = batch['prompt_policy_input_ids'].to(self.device)
-            rm_query = batch['prompt_reward_input_ids'].to(self.device)
-            context_length = query.shape[1]
+        # Generate responses for both rollouts in a single pass
+        query_responses = self._generate_response(query.repeat(2, 1), context_length).sequences
+        responses = query_responses[:, context_length:]
+        
 
-            with torch.no_grad():
-                query_response = self._generate_response(query, context_length).sequences
-                response = query_response[:, context_length:]
-                
-                logprob = self._compute_logprob(self.policy, query_response, context_length, response)
-                ref_logprob = self._compute_logprob(self.reference_model, query_response, context_length, response)
-                
-                postprocessed_response = truncate_response(self.config, self.policy_tokenizer, response)
-                sequence_length = first_true_indices(postprocessed_response == self.policy_tokenizer.eos_token_id) - 1
-                
-                score = self._compute_reward_score(rm_query, postprocessed_response)
+        with torch.no_grad():
+            logprobs = self._compute_logprob(self.policy, query_responses, context_length, responses)
+            ref_logprobs = self._compute_logprob(self.reference_model, query_responses, context_length, responses)
 
-            query_responses.append(query_response)
-            responses.append(response)
-            postprocessed_responses.append(postprocessed_response)
-            logprobs.append(logprob)
-            ref_logprobs.append(ref_logprob)
-            scores.append(score)
-            sequence_lengths.append(sequence_length)
+            postprocessed_responses = truncate_response(self.config, self.policy_tokenizer, responses)
+            sequence_lengths = first_true_indices(postprocessed_responses == self.policy_tokenizer.eos_token_id) - 1
+
+            scores = self._compute_reward_score(rm_query.repeat(2, 1), postprocessed_responses)
 
         return (query_responses, responses, postprocessed_responses, logprobs, ref_logprobs, scores, sequence_lengths)
 
+    @torch.cuda.amp.autocast()
     def compute_rebel_loss(self, rollouts: Tuple[List[torch.Tensor], ...]) -> torch.Tensor:
         query_responses, responses, _, logprobs, ref_logprobs, scores, sequence_lengths = rollouts
-        
-        kl = logprobs[0] - ref_logprobs[0]
+
+        kl = logprobs - ref_logprobs
         non_score_reward = -self.kl_ctl.value * kl
-        rewards = non_score_reward + scores[0]
+        rewards = non_score_reward + scores
 
-        losses = []
-        for i in range(0, len(responses[0]), self.config.batch_size):
-            mb_responses = responses[0][i:i+self.config.batch_size]
-            mb_query_responses = query_responses[0][i:i+self.config.batch_size]
-            mb_logprobs = logprobs[0][i:i+self.config.batch_size]
-            mb_rewards = rewards[i:i+self.config.batch_size]
-            mb_sequence_lengths = sequence_lengths[0][i:i+self.config.batch_size]
+        # Compute loss for all samples at once
+        output = self.policy(
+            input_ids=query_responses,
+            attention_mask=query_responses != self.policy_tokenizer.pad_token_id,
+            return_dict=True,
+        )
+        new_logprobs = self._compute_logprob(self.policy, query_responses, responses.shape[1], responses)
 
-            output = self.policy(
-                input_ids=mb_query_responses,
-                attention_mask=mb_query_responses != self.policy_tokenizer.pad_token_id,
-                return_dict=True,
-            )
-            new_logprobs = self._compute_logprob(self.policy, mb_query_responses, mb_responses.shape[1], mb_responses)
+        ratio_logprob = new_logprobs - logprobs
+        reg_diff = ratio_logprob - self.config.rebel.eta * rewards
+        loss = (reg_diff ** 2).mean()
 
-            ratio_logprob = new_logprobs - mb_logprobs
-            reg_diff = ratio_logprob - self.config.rebel.eta * mb_rewards
-            loss = (reg_diff ** 2).mean()
-            losses.append(loss)
-
-        return torch.stack(losses).mean()
+        return loss
 
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(
@@ -138,15 +117,16 @@ class REBEL:
         
         return scores
 
+    @torch.cuda.amp.autocast()
     def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         rollouts = self.collect_rollouts(batch)
         loss = self.compute_rebel_loss(rollouts)
-        
+
         stats = {
             'loss': loss.item(),
             'kl_coef': self.kl_ctl.value,
         }
-        
+
         return loss, stats
 
     def update_kl_controller(self, kl: float, n_steps: int):
