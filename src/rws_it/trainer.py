@@ -78,7 +78,7 @@ class Trainer:
     def train(self):
         for epoch in range(self.config.num_epochs):
             self.train_epoch(epoch)
-            if self.config.eval and epoch % self.config.eval_epochs == 0:
+            if self.config.eval:
                 self.evaluate()
             self.save_checkpoint(f"checkpoint_epoch_{epoch}")
 

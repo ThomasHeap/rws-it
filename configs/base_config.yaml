@@ -32,7 +32,7 @@ response_length: 256
 num_epochs: 1
 batch_size: 8
 gradient_accumulation_steps: 4
-learning_rate: 1e-5
+learning_rate: 1e-3
 weight_decay: 0.01
 warmup_steps: 100
 max_grad_norm: 1.0
@@ -65,7 +65,7 @@ eval_batch_size: 4
 eval_steps: 1000
 eval_subsample_size: 1000
 save_steps: 1000
-log_steps: 100
+log_steps: 10
 eval_dir: "outputs/${method}/eval"
 eval_keep_gold_model_loaded: false
 
