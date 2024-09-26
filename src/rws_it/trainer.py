@@ -14,6 +14,8 @@ from .rebel import REBEL
 import random
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 from accelerate import Accelerator
+import datetime
+from pathlib import Path
 
 class Trainer:
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
@@ -31,17 +33,26 @@ class Trainer:
         self.device = accelerator.device
         self.global_step = 0
         
+        # Create time-stamped output directory
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.output_dir = Path(config.output_dir) / f"run_{timestamp}"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Save full config
+        with open(self.output_dir / "config.json", "w") as f:
+            json.dump(config, f, indent=2)
+        
         self.use_wandb = config.wandb.use_wandb
         if self.use_wandb and accelerator.is_main_process:
-            wandb.init(project=config.wandb.project, config=config)
+            wandb.init(project=config.wandb.project, config=config, dir=str(self.output_dir))
         
         self.use_tensorboard = config.tensorboard.use_tensorboard
         if self.use_tensorboard and accelerator.is_main_process:
-            self.writer = SummaryWriter(log_dir=config.tensorboard.log_dir)
+            self.writer = SummaryWriter(log_dir=self.output_dir / "tensorboard")
         
-        self.log_dir = os.path.join(config.output_dir, 'logs')
+        self.log_dir = self.output_dir / "logs"
         if accelerator.is_main_process:
-            os.makedirs(self.log_dir, exist_ok=True)
+            self.log_dir.mkdir(exist_ok=True)
         
         self.metrics = {
             'train_loss': [],
@@ -76,11 +87,9 @@ class Trainer:
         self.gold_reward_tokenizer = None
 
     def train(self):
-        for epoch in range(self.config.num_epochs):
-            self.train_epoch(epoch)
-            if self.config.eval:
-                self.evaluate()
-            self.save_checkpoint(f"checkpoint_epoch_{epoch}")
+            for epoch in range(self.config.num_epochs):
+                self.train_epoch(epoch)
+                self.save_checkpoint(f"checkpoint_epoch_{epoch}")
 
     def train_epoch(self, epoch):
         self.models['policy'].train()
@@ -88,21 +97,62 @@ class Trainer:
         
         progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.accelerator.is_local_main_process)
         for step, batch in enumerate(progress_bar):
-            with self.accelerator.accumulate(self.models['policy']):
+            # Check if gradient accumulation is enabled
+            if self.config.use_gradient_accumulation:
+                with self.accelerator.accumulate(self.models['policy']):
+                    torch.cuda.synchronize()  # Synchronize before the step
+                    step_start_time = time.time()
+                    loss, stats = self.compute_loss(batch)
+                    self.accelerator.backward(loss)
+                    
+                    if self.accelerator.sync_gradients:
+                        self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
+                    
+                    self.optimizer.step()
+                    self.lr_scheduler.step()
+                    self.optimizer.zero_grad()
+            else:
+                # If gradient accumulation is disabled, perform regular training step
+                torch.cuda.synchronize()  # Synchronize before the step
+                step_start_time = time.time()
                 loss, stats = self.compute_loss(batch)
                 self.accelerator.backward(loss)
-                
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
-                
+                self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
                 self.optimizer.step()
                 self.lr_scheduler.step()
                 self.optimizer.zero_grad()
             
             total_loss += loss.item()
             
+            torch.cuda.synchronize()  # Synchronize after the step
+            step_time = time.time() - step_start_time
+            
+            if self.config.debug.enabled and self.accelerator.is_main_process:
+                if (self.global_step % self.config.debug.print_frequency) == 0:
+                    #print parameter gradients
+                    for name, param in self.models['policy'].named_parameters():
+                        if param.grad is not None:
+                            #print to file
+                            #make output folder '/grads' if it doesn't exist
+                            if not os.path.exists(f"{self.config.output_dir}/grads"):
+                                os.makedirs(f"{self.config.output_dir}/grads")
+                                
+                            with open(f"{self.config.output_dir}/grads/{name}.txt", "a") as f:
+                                f.write(f"Step {self.global_step}: {param.grad}\n")
+            
+            # Run evaluation every eval_steps
+            if self.config.eval and self.global_step % self.config.eval_steps == 0:
+                eval_reward, eval_stats = self.evaluate()
+                self.models['policy'].train()  # Set model back to training mode
+                #save eval_reward to file
+                # with open(f"{self.config.output_dir}/eval_rewards.txt", "a") as f:
+                #     f.write(f"Step {self.global_step}: {eval_reward}\n")
+                #     for key, value in eval_stats.items():
+                #         f.write(f"{key}: {value}\n")
+                #     f.write("\n")
+                    
             if self.accelerator.is_main_process:
-                self.metrics['time_per_iter'].append(time.time() - self.start_time)
+                self.metrics['time_per_iter'].append(step_time)
                 self.metrics['train_loss'].append(loss.item())
                 
                 for key, value in stats.items():
@@ -117,7 +167,9 @@ class Trainer:
             
             progress_bar.set_postfix({'loss': loss.item()})
             self.global_step += 1
-        
+
+            
+                    
         avg_loss = total_loss / len(self.train_dataloader)
         self.accelerator.print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
 
@@ -133,6 +185,7 @@ class Trainer:
         # Subsample the evaluation dataset
         eval_subset = self.subsample_eval_data()
         
+        print(eval_subset.batch_size)
         with torch.no_grad():
             for batch in tqdm(eval_subset, desc="Evaluating", disable=not self.accelerator.is_local_main_process):
                 # Generate responses
@@ -167,11 +220,11 @@ class Trainer:
         return avg_reward, eval_stats
 
     def subsample_eval_data(self):
-        if hasattr(self.config.eval, 'subsample_size'):
+        if hasattr(self.config, 'eval_subsample_size'):
             subsample_size = min(self.config.eval_subsample_size, len(self.eval_dataloader.dataset))
             indices = random.sample(range(len(self.eval_dataloader.dataset)), subsample_size)
             subset = torch.utils.data.Subset(self.eval_dataloader.dataset, indices)
-            return torch.utils.data.DataLoader(subset, batch_size=self.eval_dataloader.batch_size)
+            return torch.utils.data.DataLoader(subset, batch_size=self.config.eval_batch_size, collate_fn=self.eval_dataloader.collate_fn)
         else:
             return self.eval_dataloader
 
@@ -236,7 +289,7 @@ class Trainer:
             self.writer.add_scalar(name, value, step)
 
     def save_metrics(self):
-        with open(os.path.join(self.log_dir, 'metrics.json'), 'w') as f:
+        with open(self.log_dir / 'metrics.json', 'w') as f:
             json.dump(self.metrics, f)
 
     def plot_metrics(self):
@@ -258,7 +311,7 @@ class Trainer:
             fig.delaxes(axs[i])
         
         plt.tight_layout()
-        plt.savefig(os.path.join(self.log_dir, f'metrics_step_{self.global_step}.png'))
+        plt.savefig(self.log_dir / f'metrics_step_{self.global_step}.png')
         plt.close()
 
     def save_checkpoint(self, name):
@@ -267,7 +320,7 @@ class Trainer:
             'optimizer_state_dict': self.optimizer.state_dict(),
             'config': self.config
         }
-        torch.save(checkpoint, f"{self.config.output_dir}/{name}.pt")
+        torch.save(checkpoint, self.output_dir / f"{name}.pt")
         print(f"Checkpoint saved: {name}")
 
     def load_checkpoint(self, path):
@@ -281,6 +334,8 @@ class Trainer:
             self.writer.close()
         self.save_metrics()
         self.plot_metrics()
+        if self.use_wandb:
+            wandb.finish()
         
 
 
@@ -367,7 +422,7 @@ class REBELTrainer(Trainer):
             self.global_step += 1
 
             if self.config.rebel.use_kl_ctl:
-                self.rebel.kl_ctl.update(stats['kl'], self.config.batch_size)
+                self.rebel.kl_ctl.update(stats['kl_coef'], self.config.batch_size)
         
         avg_loss = total_loss / len(self.train_dataloader)
         print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")

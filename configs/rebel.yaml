@@ -7,8 +7,10 @@ method: "rebel"
 rebel:
   noptepochs: 4
   eta: 0.2
-  rollout_batch_size: 8
+  rollout_batch_size: 16
   use_kl_ctl: true
   kl_coef: 0.05
   penalty_reward_value: -4
 
+# Override any base settings if needed
+batch_size: 2

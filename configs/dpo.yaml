@@ -11,7 +11,7 @@ dpo:
   padding_side: "right"
 
 # Override any base settings if needed
-learning_rate: 5e-6
+learning_rate: 5.0e-6
 
 # Dataset Settings
 dataset_config: "alpaca_human_preference"

@@ -3,6 +3,7 @@ import torch.nn.functional as F
 from typing import Dict, Tuple, List
 from transformers import PreTrainedModel, PreTrainedTokenizer
 from .utils import truncate_response, first_true_indices
+import numpy as np
 
 class AdaptiveKLController:
     def __init__(self, init_kl_coef: float):
@@ -10,7 +11,7 @@ class AdaptiveKLController:
 
     def update(self, current: float, n_steps: int):
         target = 6.0
-        proportional_error = torch.clip(current / target - 1, -0.2, 0.2)
+        proportional_error = np.clip(current / target - 1, -0.2, 0.2)
         mult = 1 + proportional_error * n_steps / 10000
         self.value *= mult
 
@@ -25,7 +26,7 @@ class REBEL:
         self.device = next(self.policy.parameters()).device
         self.kl_ctl = AdaptiveKLController(config.reward.kl_coef)
 
-    @torch.cuda.amp.autocast()  # Enable automatic mixed precision
+    @torch.amp.autocast('cuda')  # Enable automatic mixed precision
     def collect_rollouts(self, batch: Dict[str, torch.Tensor]) -> Tuple[List[torch.Tensor], ...]:
         query = batch['prompt_policy_input_ids'].to(self.device)
         rm_query = batch['prompt_reward_input_ids'].to(self.device)
@@ -47,7 +48,7 @@ class REBEL:
 
         return (query_responses, responses, postprocessed_responses, logprobs, ref_logprobs, scores, sequence_lengths)
 
-    @torch.cuda.amp.autocast()
+    @torch.amp.autocast('cuda')
     def compute_rebel_loss(self, rollouts: Tuple[List[torch.Tensor], ...]) -> torch.Tensor:
         query_responses, responses, _, logprobs, ref_logprobs, scores, sequence_lengths = rollouts
 
@@ -69,6 +70,7 @@ class REBEL:
         
         return loss, stats
 
+    @torch.amp.autocast('cuda')
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(
             query,
@@ -86,6 +88,7 @@ class REBEL:
             return_dict_in_generate=True
         )
 
+    @torch.amp.autocast('cuda')
     def _compute_logprob(self, model: PreTrainedModel, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
         output = model(
             input_ids=query_response,
@@ -98,6 +101,7 @@ class REBEL:
         logprob = torch.gather(all_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
         return (logprob * (response != self.policy_tokenizer.pad_token_id)).sum(-1)
 
+    @torch.amp.autocast('cuda')
     def _compute_reward_score(self, rm_query: torch.Tensor, response: torch.Tensor) -> torch.Tensor:
         prompt = self.reward_tokenizer.batch_decode(rm_query, skip_special_tokens=False)
         responses = self.policy_tokenizer.batch_decode(response, skip_special_tokens=False)
@@ -117,7 +121,7 @@ class REBEL:
         
         return scores
 
-    # @torch.cuda.amp.autocast()
+    # @torch.amp.autocast('cuda')
     # def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     #     rollouts = self.collect_rollouts(batch)
     #     loss = self.compute_rebel_loss(rollouts)

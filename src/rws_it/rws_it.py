@@ -14,7 +14,7 @@ class RWSIT:
         self.reference_model = models['reference']
         self.device = next(self.policy.parameters()).device
 
-    @torch.cuda.amp.autocast()
+    @torch.amp.autocast('cuda')
     def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict]:
         query = batch['prompt_policy_input_ids'].to(self.device)
         rm_query = batch['prompt_reward_input_ids'].to(self.device)
@@ -47,7 +47,7 @@ class RWSIT:
 
         return loss, stats
 
-    @torch.cuda.amp.autocast()
+    @torch.amp.autocast('cuda')
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(
             query,
@@ -65,7 +65,7 @@ class RWSIT:
             return_dict_in_generate=True
         )
 
-    @torch.cuda.amp.autocast()
+    @torch.amp.autocast('cuda')
     def _compute_logprob(self, model: PreTrainedModel, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
         output = model(
             input_ids=query_response,
@@ -78,7 +78,7 @@ class RWSIT:
         logprob = torch.gather(all_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
         return (logprob * (response != self.policy_tokenizer.pad_token_id)).sum(-1)
 
-
+    @torch.amp.autocast('cuda')
     def _compute_reference_logprob(self, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             output = self.reference_model(
@@ -92,6 +92,7 @@ class RWSIT:
             ref_logprob = torch.gather(all_ref_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
         return ref_logprob
 
+    @torch.amp.autocast('cuda')
     def _compute_policy_logprob(self, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
         output = self.policy(
             input_ids=query_response.sequences,
@@ -104,6 +105,7 @@ class RWSIT:
         policy_logprob = torch.gather(all_policy_logprob, 2, response.unsqueeze(-1)).squeeze(-1)
         return policy_logprob
 
+    @torch.amp.autocast('cuda')
     def _compute_reward_scores(self, rm_query: torch.Tensor, response: torch.Tensor) -> torch.Tensor:
         postprocessed_responses = truncate_response(self.config, self.policy_tokenizer, response)
         sequence_lengths = first_true_indices(postprocessed_responses == self.policy_tokenizer.eos_token_id) - 1

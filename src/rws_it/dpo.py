@@ -16,6 +16,7 @@ class DPO:
         self.label_smoothing = config.get('label_smoothing', 0.0)
         self.running = RunningMoments()
 
+    @torch.amp.autocast('cuda')
     def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         chosen = batch['chosen_input_ids']
         rejected = batch['rejected_input_ids']
@@ -51,6 +52,7 @@ class DPO:
 
         return loss, stats
 
+    @torch.amp.autocast('cuda')
     def _pad_to_length(self, tensor: torch.Tensor, length: int) -> torch.Tensor:
         return torch.nn.functional.pad(
             tensor,
@@ -59,6 +61,7 @@ class DPO:
             value=self.policy_tokenizer.pad_token_id
         )
 
+    @torch.amp.autocast('cuda')
     def _compute_logps(self, model: PreTrainedModel, input_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         with torch.set_grad_enabled(model.training):
             outputs = model(
@@ -81,6 +84,7 @@ class DPO:
         
         return logps, size
 
+    @torch.amp.autocast('cuda')
     def _dpo_loss(self,
                   policy_chosen_logps: torch.Tensor,
                   policy_rejected_logps: torch.Tensor,
