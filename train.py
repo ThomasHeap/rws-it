@@ -7,6 +7,7 @@ from datasets import load_dataset
 from accelerate import Accelerator
 from rws_it import get_models, get_tokenized_datasets, prepare_dataloaders, DataCollatorWithPadding, DPODataCollator, Trainer, REBELTrainer, RWSITTrainer, DPOTrainer
 import wandb
+import deepspeed
 
 os.environ['HF_HOME'] = '../cache/'
 
@@ -38,14 +39,8 @@ def get_optimizer(model, config):
         raise ValueError(f"Unsupported optimizer: {config.optimizer.name}")
 
 def train(config):
-    # Set up accelerator
-    accelerator = Accelerator(
-        gradient_accumulation_steps=config.gradient_accumulation_steps,
-        mixed_precision=config.mixed_precision
-    )
-
-    # Set seed for reproducibility
-    set_seed(config.seed)
+    # Set up DeepSpeed
+    deepspeed.init_distributed()
 
     # Load models and tokenizers
     models, tokenizers = get_models(config)
@@ -65,9 +60,16 @@ def train(config):
     # Initialize optimizer
     optimizer = get_optimizer(models['policy'], config)
 
+    # Initialize DeepSpeed engine
+    model_engine, optimizer, _, _ = deepspeed.initialize(
+        model=models['policy'],
+        optimizer=optimizer,
+        config=config.deepspeed
+    )
+
     # Initialize learning rate scheduler
     from transformers import get_linear_schedule_with_warmup
-    num_update_steps_per_epoch = len(train_dataloader) // config.gradient_accumulation_steps
+    num_update_steps_per_epoch = len(train_dataloader)
     num_training_steps = config.num_epochs * num_update_steps_per_epoch
     lr_scheduler = get_linear_schedule_with_warmup(
         optimizer, 
@@ -77,11 +79,11 @@ def train(config):
 
     # Initialize trainer
     if config.method == 'rws_it':
-        trainer = RWSITTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator)
+        trainer = RWSITTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, model_engine)
     elif config.method == 'dpo':
-        trainer = DPOTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator)
+        trainer = DPOTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, model_engine)
     elif config.method == 'rebel':
-        trainer = REBELTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator)
+        trainer = REBELTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, model_engine)
     else:
         raise ValueError(f"Unsupported method: {config.method}")
 
@@ -90,11 +92,13 @@ def train(config):
 
     # Final evaluation
     final_reward, final_stats = trainer.evaluate()
-    accelerator.print(f"Final evaluation reward: {final_reward:.4f}")
-    accelerator.print(f"Final evaluation stats: {final_stats}")
+    if torch.distributed.get_rank() == 0:
+        print(f"Final evaluation reward: {final_reward:.4f}")
+        print(f"Final evaluation stats: {final_stats}")
 
     # Save final model
-    trainer.save_checkpoint("final_model")
+    if torch.distributed.get_rank() == 0:
+        trainer.save_checkpoint("final_model")
 
     # Close trainer
     trainer.close()
