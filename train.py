@@ -8,6 +8,9 @@ from accelerate import Accelerator
 from rws_it import get_models, get_tokenized_datasets, prepare_dataloaders, DataCollatorWithPadding, DPODataCollator, Trainer, REBELTrainer, RWSITTrainer, DPOTrainer
 import wandb
 import deepspeed
+import time 
+import socket
+import random
 
 os.environ['HF_HOME'] = '../cache/'
 
@@ -38,9 +41,50 @@ def get_optimizer(model, config):
     else:
         raise ValueError(f"Unsupported optimizer: {config.optimizer.name}")
 
+def get_parameter_groups(model):
+    no_decay = ["bias", "LayerNorm.weight"]
+    optimizer_grouped_parameters = [
+        {
+            "params": [p for n, p in model.named_parameters() if not any(nd in n for nd in no_decay) and p.requires_grad],
+            "weight_decay": 0.01,
+        },
+        {
+            "params": [p for n, p in model.named_parameters() if any(nd in n for nd in no_decay) and p.requires_grad],
+            "weight_decay": 0.0,
+        },
+    ]
+    return optimizer_grouped_parameters
+
+def find_free_port(start_port=20000, end_port=29999, max_attempts=100):
+    for attempt in range(max_attempts):
+        port = random.randint(start_port, end_port)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(('', port))
+                return port
+        except OSError:
+            continue
+    raise RuntimeError("Unable to find a free port after {} attempts".format(max_attempts))
+
 def train(config):
-    # Set up DeepSpeed
-    deepspeed.init_distributed()
+    #Set up DeepSpeed
+    if 'MASTER_PORT' not in os.environ:
+        free_port = find_free_port()
+        os.environ['MASTER_PORT'] = str(free_port)
+    print(f"Using port: {os.environ['MASTER_PORT']}")
+    
+    max_init_attempts = 5
+    for attempt in range(max_init_attempts):
+        try:
+            deepspeed.init_distributed()
+            break
+        except RuntimeError as e:
+            if attempt == max_init_attempts - 1:
+                raise
+            print(f"Attempt {attempt + 1} failed to initialize distributed environment. Retrying...")
+            time.sleep(random.uniform(1, 5))  # Random delay before retry
+            os.environ['MASTER_PORT'] = str(find_free_port())
+            print(f"New port: {os.environ['MASTER_PORT']}")
 
     # Load models and tokenizers
     models, tokenizers = get_models(config)
@@ -57,33 +101,34 @@ def train(config):
     
     train_dataloader, eval_dataloader = prepare_dataloaders(config, tokenized_datasets, data_collator)
 
-    # Initialize optimizer
-    optimizer = get_optimizer(models['policy'], config)
+    # Prepare model parameters
+    param_groups = get_parameter_groups(models['policy'])
+
+    # Calculate and set correct batch sizes and steps for DeepSpeed
+    world_size = torch.distributed.get_world_size()
+    train_batch_size = config.deepspeed.train_micro_batch_size_per_gpu * config.deepspeed.gradient_accumulation_steps * world_size
+    num_update_steps_per_epoch = len(train_dataloader) // config.deepspeed.gradient_accumulation_steps
+    num_training_steps = config.num_epochs * num_update_steps_per_epoch
+
+    # Update DeepSpeed config
+    ds_config = OmegaConf.to_container(config.deepspeed, resolve=True)
+    ds_config['train_batch_size'] = train_batch_size
+    ds_config['scheduler']['params']['total_num_steps'] = num_training_steps
 
     # Initialize DeepSpeed engine
     model_engine, optimizer, _, _ = deepspeed.initialize(
         model=models['policy'],
-        optimizer=optimizer,
-        config=config.deepspeed
-    )
-
-    # Initialize learning rate scheduler
-    from transformers import get_linear_schedule_with_warmup
-    num_update_steps_per_epoch = len(train_dataloader)
-    num_training_steps = config.num_epochs * num_update_steps_per_epoch
-    lr_scheduler = get_linear_schedule_with_warmup(
-        optimizer, 
-        num_warmup_steps=config.warmup_steps, 
-        num_training_steps=num_training_steps
+        model_parameters=param_groups,
+        config=ds_config
     )
 
     # Initialize trainer
     if config.method == 'rws_it':
-        trainer = RWSITTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, model_engine)
+        trainer = RWSITTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, None, model_engine)
     elif config.method == 'dpo':
-        trainer = DPOTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, model_engine)
+        trainer = DPOTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, None, model_engine)
     elif config.method == 'rebel':
-        trainer = REBELTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, model_engine)
+        trainer = REBELTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, None, model_engine)
     else:
         raise ValueError(f"Unsupported method: {config.method}")
 

@@ -12,5 +12,7 @@ rebel:
   kl_coef: 0.05
   penalty_reward_value: -4
 
-# Override any base settings if needed
-batch_size: 2
+# Override DeepSpeed settings if needed
+deepspeed:
+  train_micro_batch_size_per_gpu: 2
+  gradient_accumulation_steps: 2

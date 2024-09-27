@@ -101,14 +101,14 @@ def prepare_dataloaders(config, tokenized_datasets, data_collator):
         train_dataloader = DataLoader(
             tokenized_datasets[config.train_split], 
             shuffle=True, 
-            batch_size=config.batch_size, 
-            collate_fn=data_collator,
+            batch_size=config.deepspeed.train_micro_batch_size_per_gpu, 
+            collate_fn=data_collator
         )
         eval_dataloader = DataLoader(
             tokenized_datasets[config.val_split], 
             shuffle=False, 
             batch_size=config.eval_batch_size, 
-            collate_fn=data_collator,
+            collate_fn=data_collator
         )
     else:
         # Create a validation split
@@ -125,14 +125,14 @@ def prepare_dataloaders(config, tokenized_datasets, data_collator):
         train_dataloader = DataLoader(
             train_dataset, 
             shuffle=True, 
-            batch_size=config.batch_size, 
-            collate_fn=data_collator,
+            batch_size=config.deepspeed.train_micro_batch_size_per_gpu, 
+            collate_fn=data_collator
         )
         eval_dataloader = DataLoader(
             eval_dataset, 
             shuffle=False, 
             batch_size=config.eval_batch_size, 
-            collate_fn=data_collator,
+            collate_fn=data_collator
         )
     
     return train_dataloader, eval_dataloader

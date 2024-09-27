@@ -15,11 +15,12 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 import datetime
 from pathlib import Path
 import deepspeed
+from omegaconf import OmegaConf
 
 class Trainer:
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler):
+                 optimizer, lr_scheduler, model_engine):
         self.config = config
         self.models = models
         self.tokenizers = tokenizers
@@ -27,6 +28,7 @@ class Trainer:
         self.eval_dataloader = eval_dataloader
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
+        self.model_engine = model_engine
         
         self.global_step = 0
         
@@ -37,11 +39,11 @@ class Trainer:
         
         # Save full config
         with open(self.output_dir / "config.json", "w") as f:
-            json.dump(config, f, indent=2)
+            json.dump(OmegaConf.to_container(config, resolve=True), f, indent=2)
         
         self.use_wandb = config.wandb.use_wandb
         if self.use_wandb:
-            wandb.init(project=config.wandb.project, config=config, dir=str(self.output_dir))
+            wandb.init(project=config.wandb.project, config=OmegaConf.to_container(config, resolve=True), dir=str(self.output_dir))
         
         self.use_tensorboard = config.tensorboard.use_tensorboard
         if self.use_tensorboard:
@@ -61,17 +63,17 @@ class Trainer:
         self.gold_reward_model = None
         self.gold_reward_tokenizer = None
 
-        # Initialize DeepSpeed
-        model_engine, optimizer, _, _ = deepspeed.initialize(
-            model=self.models['policy'],
-            optimizer=self.optimizer,
-            config=self.config.deepspeed
-        )
-        self.model_engine = model_engine
-
         # Load gold reward model if keep_loaded is True
         if self.config.eval_keep_gold_model_loaded:
             self.load_gold_reward_model()
+            
+        self.params_require_grad = any(p.requires_grad for p in self.model_engine.module.parameters())
+        if not self.params_require_grad:
+            print("Warning: None of the model parameters require gradients. Training may not have any effect.")
+        
+        # Check if we're using distributed training
+        self.is_distributed = isinstance(self.model_engine, torch.nn.parallel.DistributedDataParallel) or \
+                              hasattr(self.model_engine, 'module')
 
     def load_gold_reward_model(self):
         self.gold_reward_model = AutoModelForSequenceClassification.from_pretrained(self.config.gold_reward_model_id).to(self.model_engine.device)
@@ -84,6 +86,11 @@ class Trainer:
         self.gold_reward_model = None
         self.gold_reward_tokenizer = None
 
+    def is_main_process(self):
+        if self.is_distributed:
+            return torch.distributed.get_rank() == 0
+        return True
+    
     def train(self):
         for epoch in range(self.config.num_epochs):
             self.train_epoch(epoch)
@@ -93,52 +100,44 @@ class Trainer:
         self.model_engine.train()
         total_loss = 0
         
-        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}")
+        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.is_main_process())
         for step, batch in enumerate(progress_bar):
-            step_start_time = time.time()
-            
+            batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
+
+            # Forward pass
             loss, stats = self.compute_loss(batch)
-            
+
+            # Backward pass
             self.model_engine.backward(loss)
+
+            # Optimizer step
             self.model_engine.step()
             
             total_loss += loss.item()
             
-            step_time = time.time() - step_start_time
-            
-            if self.config.debug.enabled:
-                if (self.global_step % self.config.debug.print_frequency) == 0:
-                    if not os.path.exists(f"{self.config.output_dir}/grads"):
-                        os.makedirs(f"{self.config.output_dir}/grads")
-                    
-                    for name, param in self.model_engine.module.named_parameters():
-                        if param.grad is not None:
-                            with open(f"{self.config.output_dir}/grads/{name}.txt", "a") as f:
-                                f.write(f"Step {self.global_step}: {param.grad}\n")
-            
-            # Run evaluation every eval_steps
-            if self.config.eval and self.global_step % self.config.eval_steps == 0:
-                eval_reward, eval_stats = self.evaluate()
-                self.model_engine.train()  # Set model back to training mode
-            
-            self.metrics['time_per_iter'].append(step_time)
-            self.metrics['train_loss'].append(loss.item())
-            
-            for key, value in stats.items():
-                if key not in self.metrics:
-                    self.metrics[key] = []
-                self.metrics[key].append(value)
-            
-            if self.global_step % self.config.log_steps == 0:
-                self.log_stats(epoch, step, loss.item(), stats)
-                self.save_metrics()
-                self.plot_metrics()
+            if self.is_main_process():
+                self.metrics['train_loss'].append(loss.item())
+                
+                for key, value in stats.items():
+                    if key not in self.metrics:
+                        self.metrics[key] = []
+                    self.metrics[key].append(value)
+                
+                if self.global_step % self.config.log_steps == 0:
+                    self.log_stats(epoch, step, loss.item(), stats)
+                    self.save_metrics()
+                    self.plot_metrics()
             
             progress_bar.set_postfix({'loss': loss.item()})
             self.global_step += 1
+
+            if self.config.eval and self.global_step % self.config.eval_steps == 0:
+                eval_reward, eval_stats = self.evaluate()
+                self.model_engine.train()
         
         avg_loss = total_loss / len(self.train_dataloader)
-        print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
+        if self.is_main_process():
+            print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
 
     def evaluate(self):
         self.model_engine.eval()
@@ -192,7 +191,7 @@ class Trainer:
         responses = self.model_engine.module.generate(
             input_ids=batch['prompt_policy_input_ids'].to(self.model_engine.device),
             attention_mask=batch['prompt_policy_attention_mask'].to(self.model_engine.device),
-            max_new_tokens=self.config.eval_max_length,
+            max_new_tokens=self.config.eval_response_length,
             num_beams=self.config.eval_num_beams,
             do_sample=self.config.eval_do_sample,
             temperature=self.config.eval_temperature,
@@ -263,7 +262,7 @@ class Trainer:
             fig.delaxes(axs[i])
         
         plt.tight_layout()
-        plt.savefig(self.log_dir / f'metrics_step_{self.global_step}.png')
+        plt.savefig(self.log_dir / f'metrics_step.png')
         plt.close()
 
     def save_checkpoint(self, name):
@@ -286,9 +285,9 @@ class Trainer:
 class RWSITTrainer(Trainer):
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler):
+                 optimizer, lr_scheduler, model_engine):
         super().__init__(config, models, tokenizers, train_dataloader, eval_dataloader, 
-                         optimizer, lr_scheduler)
+                         optimizer, lr_scheduler, model_engine)
         self.rwsit = RWSIT(config, models, tokenizers)
 
     def compute_loss(self, batch):
@@ -298,9 +297,9 @@ class RWSITTrainer(Trainer):
 class DPOTrainer(Trainer):
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler):
+                 optimizer, lr_scheduler, model_engine):
         super().__init__(config, models, tokenizers, train_dataloader, eval_dataloader, 
-                         optimizer, lr_scheduler)
+                         optimizer, lr_scheduler, model_engine)
         self.dpo = DPO(config, models, tokenizers)
 
     def compute_loss(self, batch):
@@ -309,55 +308,60 @@ class DPOTrainer(Trainer):
 class REBELTrainer(Trainer):
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler):
+                 optimizer, lr_scheduler, model_engine):
         super().__init__(config, models, tokenizers, train_dataloader, eval_dataloader, 
-                         optimizer, lr_scheduler)
+                         optimizer, lr_scheduler, model_engine)
         self.rebel = REBEL(config, models, tokenizers)
 
     def train_epoch(self, epoch):
         self.model_engine.train()
         total_loss = 0
         
-        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}")
+        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.is_main_process())
         for step, batch in enumerate(progress_bar):
-            step_start_time = time.time()
-            
             batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
-            
-            rollouts = self.generate_rollouts(batch)
-            
-            for _ in range(self.config.rebel.noptepochs):
-                loss, stats = self.compute_loss(rollouts)
-                
-                self.model_engine.backward(loss)
-                self.model_engine.step()
-            
-            step_time = time.time() - step_start_time
+
+            # Forward pass
+            loss, stats = self.compute_loss(batch)
+
+            # Backward pass
+            self.model_engine.backward(loss)
+
+            # Optimizer step
+            self.model_engine.step()
             
             total_loss += loss.item()
             
-            self.metrics['time_per_iter'].append(step_time)
-            self.metrics['train_loss'].append(loss.item())
-            
-            for key, value in stats.items():
-                if key not in self.metrics:
-                    self.metrics[key] = []
-                self.metrics[key].append(value)
-            
-            if self.global_step % self.config.log_steps == 0:
-                self.log_stats(epoch, step, loss.item(), stats)
-                self.save_metrics()
-                self.plot_metrics()
+            if self.is_main_process():
+                self.metrics['train_loss'].append(loss.item())
+                
+                for key, value in stats.items():
+                    if key not in self.metrics:
+                        self.metrics[key] = []
+                    self.metrics[key].append(value)
+                
+                if self.global_step % self.config.log_steps == 0:
+                    self.log_stats(epoch, step, loss.item(), stats)
+                    self.save_metrics()
+                    self.plot_metrics()
             
             progress_bar.set_postfix({'loss': loss.item()})
             self.global_step += 1
 
             if self.config.rebel.use_kl_ctl:
                 self.rebel.kl_ctl.update(stats['kl_coef'], self.config.batch_size)
+            
+            if self.config.eval and self.global_step % self.config.eval_steps == 0:
+                eval_reward, eval_stats = self.evaluate()
+                self.model_engine.train()
         
         avg_loss = total_loss / len(self.train_dataloader)
-        print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
+        if self.is_main_process():
+            print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
 
+
+    
+            
     def generate_rollouts(self, batch):
         self.model_engine.eval()
         

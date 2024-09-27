@@ -47,21 +47,21 @@ class RWSIT:
 
         return loss, stats
 
-    @torch.amp.autocast('cuda')
+    @torch.cuda.amp.autocast()
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
         return self.policy.generate(
             query,
             min_new_tokens=self.config.task.response_length,
             max_new_tokens=self.config.task.response_length,
             pad_token_id=self.policy_tokenizer.pad_token_id,
-            num_beams=1,
-            do_sample=True,
-            temperature=self.config.temperature,
-            top_k=self.config.top_k,
-            top_p=self.config.top_p,
+            num_beams=self.config.get('num_beams', 1),
+            do_sample=self.config.get('do_sample', True),
+            temperature=self.config.get('temperature', 0.7),
+            top_k=self.config.get('top_k', 50),
+            top_p=self.config.get('top_p', 1.0),
             eos_token_id=self.policy_tokenizer.eos_token_id,
-            early_stopping=True,
-            use_cache=False,  # Enable caching for faster generation
+            early_stopping=False,  # Set to False to remove the warning
+            use_cache=True,  # Enable caching for faster generation
             return_dict_in_generate=True
         )
 
