@@ -104,6 +104,9 @@ class Trainer:
         for step, batch in enumerate(progress_bar):
             batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
 
+            torch.cuda.synchronize()  # Synchronize before the step
+            step_start_time = time.time()
+                    
             # Forward pass
             loss, stats = self.compute_loss(batch)
 
@@ -115,8 +118,12 @@ class Trainer:
             
             total_loss += loss.item()
             
+            torch.cuda.synchronize()  # Synchronize after the step
+            step_time = time.time() - step_start_time
+            
             if self.is_main_process():
                 self.metrics['train_loss'].append(loss.item())
+                self.metrics['time_per_iter'].append(step_time)
                 
                 for key, value in stats.items():
                     if key not in self.metrics:
@@ -253,7 +260,14 @@ class Trainer:
         axs = axs.flatten()
         
         for i, (key, values) in enumerate(self.metrics.items()):
-            axs[i].plot(values)
+            
+            # multiply steps by self.config.eval_steps to get the actual step number for eval_reward
+            if key == 'eval_reward':
+                axs[i].plot([i*self.config.eval_steps for i in range(len(values))], values)
+            else:
+                axs[i].plot(values)
+                
+            
             axs[i].set_title(key)
             axs[i].set_xlabel('Steps')
             axs[i].set_ylabel('Value')
@@ -262,7 +276,7 @@ class Trainer:
             fig.delaxes(axs[i])
         
         plt.tight_layout()
-        plt.savefig(self.log_dir / f'metrics_step.png')
+        plt.savefig(self.log_dir / f'metrics.png')
         plt.close()
 
     def save_checkpoint(self, name):
@@ -321,8 +335,14 @@ class REBELTrainer(Trainer):
         for step, batch in enumerate(progress_bar):
             batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
 
-            # Forward pass
-            loss, stats = self.compute_loss(batch)
+            # Time
+            torch.cuda.synchronize()
+            step_start_time = time.time()
+            # Generate rollouts
+            rollouts = self.rebel.collect_rollouts(batch)
+
+            # Compute loss
+            loss, stats = self.rebel.compute_rebel_loss(rollouts)
 
             # Backward pass
             self.model_engine.backward(loss)
@@ -332,8 +352,12 @@ class REBELTrainer(Trainer):
             
             total_loss += loss.item()
             
+            torch.cuda.synchronize()
+            step_time = time.time() - step_start_time
+            
             if self.is_main_process():
                 self.metrics['train_loss'].append(loss.item())
+                self.metrics['time_per_iter'].append(step_time)
                 
                 for key, value in stats.items():
                     if key not in self.metrics:

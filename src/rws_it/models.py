@@ -106,7 +106,10 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
         task_type="CAUSAL_LM"
     )
     policy.enable_input_require_grads()
-    policy.gradient_checkpointing_enable()
+    if config.gradient_checkpointing:
+        policy.gradient_checkpointing_enable()
+    else:
+        policy.gradient_checkpointing_disable()
     policy = get_peft_model(policy, lora_config)
 
     models['policy'] = policy

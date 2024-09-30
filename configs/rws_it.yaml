@@ -15,3 +15,6 @@ rws_it:
 deepspeed:
   train_micro_batch_size_per_gpu: 2
   gradient_accumulation_steps: 2
+
+#override the default learning rate
+learning_rate: 5.0e-5

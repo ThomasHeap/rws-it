@@ -41,7 +41,7 @@ class RWSIT:
         loss = -(w_k * policy_logprobs).sum(0).mean()
 
         stats = {
-            'loss': loss.item(),
+            'weight_entropy': -(w_k * torch.log(w_k + 1e-8)).sum(0).mean().item(),
             'mean_reward': reward_scores.mean().item(),
         }
 
@@ -49,21 +49,22 @@ class RWSIT:
 
     @torch.cuda.amp.autocast()
     def _generate_response(self, query: torch.Tensor, context_length: int) -> torch.Tensor:
-        return self.policy.generate(
-            query,
-            min_new_tokens=self.config.task.response_length,
-            max_new_tokens=self.config.task.response_length,
-            pad_token_id=self.policy_tokenizer.pad_token_id,
-            num_beams=self.config.get('num_beams', 1),
-            do_sample=self.config.get('do_sample', True),
-            temperature=self.config.get('temperature', 0.7),
-            top_k=self.config.get('top_k', 50),
-            top_p=self.config.get('top_p', 1.0),
-            eos_token_id=self.policy_tokenizer.eos_token_id,
-            early_stopping=False,  # Set to False to remove the warning
-            use_cache=True,  # Enable caching for faster generation
-            return_dict_in_generate=True
-        )
+        with torch.no_grad():
+            return self.policy.generate(
+                query,
+                min_new_tokens=self.config.task.response_length,
+                max_new_tokens=self.config.task.response_length,
+                pad_token_id=self.policy_tokenizer.pad_token_id,
+                num_beams=self.config.get('num_beams', 1),
+                do_sample=self.config.get('do_sample', True),
+                temperature=self.config.get('temperature', 0.7),
+                top_k=self.config.get('top_k', 50),
+                top_p=self.config.get('top_p', 1.0),
+                eos_token_id=self.policy_tokenizer.eos_token_id,
+                early_stopping=False,  # Set to False to remove the warning
+                use_cache=True,  # Enable caching for faster generation
+                return_dict_in_generate=True
+            )
 
     @torch.amp.autocast('cuda')
     def _compute_logprob(self, model: PreTrainedModel, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
@@ -108,12 +109,17 @@ class RWSIT:
     @torch.amp.autocast('cuda')
     def _compute_reward_scores(self, rm_query: torch.Tensor, response: torch.Tensor) -> torch.Tensor:
         postprocessed_responses = truncate_response(self.config, self.policy_tokenizer, response)
-        sequence_lengths = first_true_indices(postprocessed_responses == self.policy_tokenizer.eos_token_id) - 1
+        
+        #sequence_lengths = first_true_indices(postprocessed_responses == self.policy_tokenizer.eos_token_id) - 1
         
         prompt = self.reward_tokenizer.batch_decode(rm_query, skip_special_tokens=False)
         responses = self.policy_tokenizer.batch_decode(postprocessed_responses, skip_special_tokens=False)
         text = [f"{p} {r.replace(self.policy_tokenizer.eos_token, ' ' + self.reward_tokenizer.eos_token)}" for p, r in zip(prompt, responses)]
         
+        ## Truncate from the left for the reward calculation
+        old_side = self.reward_tokenizer.truncation_side
+        self.reward_tokenizer.truncation_side = "left"
+    
         rm_response_tokens = self.reward_tokenizer(
             text,
             padding='max_length',
@@ -122,6 +128,7 @@ class RWSIT:
             add_special_tokens=False,
             return_tensors='pt'
         ).to(self.device)
+        self.reward_tokenizer.truncation_side = old_side
         
         reward_scores = self.reward_model(**rm_response_tokens).logits
         return reward_scores.squeeze(-1)

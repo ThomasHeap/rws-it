@@ -23,7 +23,8 @@ response_length: 1028
 # Training Settings
 num_epochs: 10
 gradient_accumulation_steps: 4
-learning_rate: 5.0e-6
+gradient_checkpointing: false
+learning_rate: 5.0e-7
 weight_decay: 0.01
 warmup_steps: 100
 max_grad_norm: 1.0
@@ -67,10 +68,8 @@ deepspeed:
       eps: 1e-8
       weight_decay: ${weight_decay}
   scheduler:
-    type: WarmupDecayLR
+    type: WarmupCosineLR
     params:
-      warmup_min_lr: 0
-      warmup_max_lr: ${learning_rate}
       warmup_num_steps: ${warmup_steps}
   gradient_clipping: ${max_grad_norm}
   fp16:
