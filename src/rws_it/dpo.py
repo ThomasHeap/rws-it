@@ -14,40 +14,50 @@ class DPO:
         self.loss_type = config.dpo.loss_type
         self.reference_free = config.dpo.reference_free
         self.label_smoothing = config.get('label_smoothing', 0.0)
-        self.running = RunningMoments()
 
     @torch.amp.autocast('cuda')
     def compute_loss(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        chosen = batch['chosen_input_ids']
-        rejected = batch['rejected_input_ids']
+        chosen_input_ids = batch['chosen_input_ids']
+        chosen_attention_mask = batch['chosen_attention_mask']
+        rejected_input_ids = batch['rejected_input_ids']
+        rejected_attention_mask = batch['rejected_attention_mask']
 
-        # Pad chosen and rejected to the same length
-        max_length = max(chosen.size(1), rejected.size(1))
-        chosen = self._pad_to_length(chosen, max_length)
-        rejected = self._pad_to_length(rejected, max_length)
+        # Combine chosen and rejected inputs for a single forward pass
+        combined_input_ids = torch.cat([chosen_input_ids, rejected_input_ids], dim=0)
+        combined_attention_mask = torch.cat([chosen_attention_mask, rejected_attention_mask], dim=0)
 
-        policy_chosen_logps, policy_chosen_size = self._compute_logps(self.policy, chosen)
-        policy_rejected_logps, policy_rejected_size = self._compute_logps(self.policy, rejected)
-        
+        # Single forward pass for policy model
+        policy_outputs = self.policy(input_ids=combined_input_ids, attention_mask=combined_attention_mask)
+        policy_logits = policy_outputs.logits
+
+        # Split logits back into chosen and rejected
+        batch_size = chosen_input_ids.size(0)
+        policy_chosen_logits, policy_rejected_logits = policy_logits.split(batch_size)
+
+        # Compute log probabilities
+        policy_chosen_logps = self._compute_logprobs(policy_chosen_logits, chosen_input_ids, chosen_attention_mask)
+        policy_rejected_logps = self._compute_logprobs(policy_rejected_logits, rejected_input_ids, rejected_attention_mask)
+
         if not self.reference_free:
-            ref_chosen_logps, ref_chosen_size = self._compute_logps(self.reference_model, chosen)
-            ref_rejected_logps, ref_rejected_size = self._compute_logps(self.reference_model, rejected)
+            with torch.no_grad():
+                ref_outputs = self.reference_model(input_ids=combined_input_ids, attention_mask=combined_attention_mask)
+                ref_logits = ref_outputs.logits
+                ref_chosen_logits, ref_rejected_logits = ref_logits.split(batch_size)
+
+                ref_chosen_logps = self._compute_logprobs(ref_chosen_logits, chosen_input_ids, chosen_attention_mask)
+                ref_rejected_logps = self._compute_logprobs(ref_rejected_logits, rejected_input_ids, rejected_attention_mask)
         else:
             ref_chosen_logps = torch.zeros_like(policy_chosen_logps)
             ref_rejected_logps = torch.zeros_like(policy_rejected_logps)
-            ref_chosen_size = policy_chosen_size
-            ref_rejected_size = policy_rejected_size
 
         loss, chosen_rewards, rejected_rewards = self._dpo_loss(
             policy_chosen_logps, policy_rejected_logps,
-            ref_chosen_logps, ref_rejected_logps,
-            policy_chosen_size, policy_rejected_size,
-            ref_chosen_size, ref_rejected_size
+            ref_chosen_logps, ref_rejected_logps
         )
 
         stats = {
-            'chosen_rewards': chosen_rewards.mean().to('cpu').item(),
-            'rejected_rewards': rejected_rewards.mean().to('cpu').item(),
+            'chosen_rewards': chosen_rewards.mean().item(),
+            'rejected_rewards': rejected_rewards.mean().item(),
         }
 
         return loss, stats
@@ -61,45 +71,22 @@ class DPO:
             value=self.policy_tokenizer.pad_token_id
         )
 
-    @torch.amp.autocast('cuda')
-    def _compute_logps(self, model: PreTrainedModel, input_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        with torch.set_grad_enabled(model.training):
-            outputs = model(
-                input_ids=input_ids,
-                attention_mask=input_ids != self.policy_tokenizer.pad_token_id,
-                return_dict=True
-            )
-        
-        logits = outputs.logits[:, :-1, :]  # Remove last token
-        labels = input_ids[:, 1:]  # Shift right
-        
-        per_token_logps = torch.gather(logits.log_softmax(-1), dim=2, index=labels.unsqueeze(2)).squeeze(2)
-        
-        # Mask out padding tokens
-        mask = (labels != self.policy_tokenizer.pad_token_id).float()
-        
-        # Compute log probabilities and sequence lengths
-        logps = (per_token_logps * mask).sum(-1)
-        size = mask.sum(-1)
-        
-        return logps, size
+    def _compute_logprobs(self, logits, input_ids, attention_mask):
+        log_probs = F.log_softmax(logits, dim=-1)
+        token_log_probs = log_probs.gather(2, input_ids.unsqueeze(-1)).squeeze(-1)
+        return (token_log_probs * attention_mask).sum(-1) / attention_mask.sum(-1)
 
     @torch.amp.autocast('cuda')
     def _dpo_loss(self,
                   policy_chosen_logps: torch.Tensor,
                   policy_rejected_logps: torch.Tensor,
                   ref_chosen_logps: torch.Tensor,
-                  ref_rejected_logps: torch.Tensor,
-                  policy_chosen_size: torch.Tensor,
-                  policy_rejected_size: torch.Tensor,
-                  ref_chosen_size: torch.Tensor,
-                  ref_rejected_size: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                  ref_rejected_logps: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         
-        # Normalize log probabilities by sequence length
-        policy_chosen_logps = policy_chosen_logps / policy_chosen_size
-        policy_rejected_logps = policy_rejected_logps / policy_rejected_size
-        ref_chosen_logps = ref_chosen_logps / ref_chosen_size
-        ref_rejected_logps = ref_rejected_logps / ref_rejected_size
+        policy_chosen_logps = policy_chosen_logps
+        policy_rejected_logps = policy_rejected_logps
+        ref_chosen_logps = ref_chosen_logps
+        ref_rejected_logps = ref_rejected_logps
 
         pi_logratios = policy_chosen_logps - policy_rejected_logps
         ref_logratios = ref_chosen_logps - ref_rejected_logps

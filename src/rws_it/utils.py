@@ -17,8 +17,19 @@ def truncate_response(args, tokenizer, responses):
     Truncates responses to the maximum length specified in args.task.response_length
     """
     trunc_idxs = first_true_indices(responses == tokenizer.eos_token_id).unsqueeze(-1)
-    new_size = [1] * (len(responses.size()) - 1) + [args.task.response_length]
-    idxs = t.arange(args.task.response_length, device=responses.device).view(*new_size)
+    response_length = min(args.task.response_length, responses.size(1))
+    new_size = [1] * (len(responses.size()) - 1) + [response_length]
+    idxs = t.arange(response_length, device=responses.device).view(*new_size)
 
-    postprocessed_responses = t.masked_fill(responses, idxs > trunc_idxs, tokenizer.pad_token_id)
+    mask = idxs >= trunc_idxs
+    postprocessed_responses = t.where(mask, tokenizer.pad_token_id, responses[:, :response_length])
     return postprocessed_responses
+
+def get_gpu_memory_usage():
+    """
+    Returns the current GPU memory usage in Gb.
+    """
+    if t.cuda.is_available():
+        return t.cuda.memory_allocated() / 1e9
+    else:
+        return 0

@@ -10,6 +10,3 @@ rws_it:
   kl_coef: 0.05
   use_adaptive_kl: false
   penalty_reward_value: -4
-
-# Override any base settings if needed
-batch_size: 2

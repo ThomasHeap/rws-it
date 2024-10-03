@@ -10,48 +10,24 @@ policy_model_id: "tlc4418/pythia_1.4b_sft_policy"
 reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
 gold_reward_model_id: "Skywork/Skywork-Reward-Llama-3.1-8B"
 
-# Reference Model Settings
-reference_model:
-  # Set to null to use the policy model as base for the reference model
-  model_id: null
-  # Number of shared layers between policy and reference model (if using policy model as base)
-  num_shared_layers: null
-  # Custom pattern for identifying shared layers (optional)
-  shared_layer_pattern: null
-
 # Data Settings
 dataset_name: "tatsu-lab/alpaca_farm"
 dataset_config: "alpaca_instructions"
 train_split: 'sft'
+batch_size: 4
 val_split: null
 val_split_size: 0.1
 max_length: 1028
-response_length: 1028
-num_workers: 4
+response_length: 728
 
 # Training Settings
 num_epochs: 10
-batch_size: 8
-use_gradient_accumulation: true
 gradient_accumulation_steps: 4
-learning_rate: 5e-4
+gradient_checkpointing: false
+learning_rate: 1.0e-7
 weight_decay: 0.01
 warmup_steps: 100
 max_grad_norm: 1.0
-fp16: true
-bf16: false
-
-# Optimizer Settings
-optimizer:
-  name: "adamw"
-  beta1: 0.9
-  beta2: 0.999
-  eps: 1e-8
-
-# Scheduler Settings
-scheduler:
-  name: "cosine"
-  num_cycles: 1
 
 # Training Generation Settings
 num_beams: 1
@@ -111,19 +87,37 @@ use_gpu: true
 num_gpus: 1
 mixed_precision: "fp16"
 
-# Task-specific Settings
-task:
-  penalty_reward_value: -4
-  query_length: 1024
-  response_length: 256
-
-# Reward Settings
-reward:
-  use_adaptive_kl: false
-  kl_coef: 0.05
-  rebel_epochs: 20
 
 # Debugging Settings
 debug:
   enabled: false
   print_frequency: 10  # Print debug info every 10 steps
+
+use_deepspeed: true
+# DeepSpeed Settings
+deepspeed:
+  train_micro_batch_size_per_gpu: ${batch_size}
+  gradient_accumulation_steps: ${gradient_accumulation_steps}
+  optimizer:
+    type: AdamW
+    params:
+      lr: ${learning_rate}
+      betas: [0.9, 0.999]
+      eps: 1e-8
+      weight_decay: ${weight_decay}
+  scheduler:
+    type: WarmupCosineLR
+    params:
+      warmup_num_steps: ${warmup_steps}
+  gradient_clipping: ${max_grad_norm}
+  fp16:
+    enabled: false
+  zero_optimization:
+    stage: 2
+    offload_optimizer:
+      device: cpu
+      pin_memory: true
+    offload_param:
+      device: cpu
+      pin_memory: true
+    overlap_comm: true

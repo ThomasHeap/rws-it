@@ -98,17 +98,25 @@ def get_tokenized_datasets(datasets: Dataset, tokenizers: Dict[str, PreTrainedTo
 def prepare_dataloaders(config, tokenized_datasets, data_collator):
     if config.val_split in tokenized_datasets.keys():
         # Use predefined validation split
-        train_dataloader = DataLoader(
-            tokenized_datasets[config.train_split], 
-            shuffle=True, 
-            batch_size=config.batch_size, 
-            collate_fn=data_collator,
-        )
+        if config.method == 'rebel':
+            train_dataloader = DataLoader(
+                tokenized_datasets[config.train_split], 
+                shuffle=True, 
+                batch_size=config.rebel.rollout_batch_size, 
+                collate_fn=data_collator
+            )
+        else:
+            train_dataloader = DataLoader(
+                tokenized_datasets[config.train_split], 
+                shuffle=True, 
+                batch_size=config.batch_size, 
+                collate_fn=data_collator
+            )
         eval_dataloader = DataLoader(
             tokenized_datasets[config.val_split], 
             shuffle=False, 
             batch_size=config.eval_batch_size, 
-            collate_fn=data_collator,
+            collate_fn=data_collator
         )
     else:
         # Create a validation split
@@ -122,17 +130,25 @@ def prepare_dataloaders(config, tokenized_datasets, data_collator):
             generator=torch.Generator().manual_seed(config.seed)  # For reproducibility
         )
         
-        train_dataloader = DataLoader(
-            train_dataset, 
-            shuffle=True, 
-            batch_size=config.batch_size, 
-            collate_fn=data_collator,
-        )
+        if config.method == 'rebel':
+            train_dataloader = DataLoader(
+                train_dataset, 
+                shuffle=True, 
+                batch_size=config.rebel.rollout_batch_size, 
+                collate_fn=data_collator
+            )
+        else:
+            train_dataloader = DataLoader(
+                train_dataset, 
+                shuffle=True, 
+                batch_size=config.batch_size, 
+                collate_fn=data_collator
+            )
         eval_dataloader = DataLoader(
             eval_dataset, 
             shuffle=False, 
             batch_size=config.eval_batch_size, 
-            collate_fn=data_collator,
+            collate_fn=data_collator
         )
     
     return train_dataloader, eval_dataloader
