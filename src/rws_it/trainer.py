@@ -156,7 +156,7 @@ class Trainer:
                     self.save_metrics()
                     self.plot_metrics()
                     print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
-                    self.plot_gpu_memory_usage(self.metrics['gpu_memory_usage'])
+                    print("Time per iteration: {:.4f} s".format(step_time))
             
             progress_bar.set_postfix({'loss': loss.item()})
             self.global_step += 1
@@ -246,7 +246,7 @@ class Trainer:
                     self.save_metrics()
                     self.plot_metrics()
                     print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
-                    self.plot_gpu_memory_usage(self.metrics['gpu_memory_usage'])
+                    print("Time per iteration: {:.4f} s".format(step_time))
             
             progress_bar.set_postfix({'loss': loss.item()})
             self.global_step += 1
@@ -572,11 +572,16 @@ class REBELTrainer(Trainer):
                                     self.metrics[key] = []
                                 self.metrics[key].append(value)
                         
+                        gpu_memory = get_gpu_memory_usage()
+                        self.metrics['gpu_memory_usage'].append(gpu_memory)
+                        self.log_scalar('gpu_memory_usage', gpu_memory, self.global_step)
+                        
                         if self.global_step % self.config.log_steps == 0:
                             self.log_stats(epoch, self.global_step, loss.item(), stats)
                             self.save_metrics()
                             self.plot_metrics()
-                            self.plot_gpu_memory_usage(self.metrics['gpu_memory_usage'])
+                            print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
+                            print("Time per iteration: {:.4f} s".format(step_time))
                 
                     progress_bar.set_postfix({'loss': loss.item()})
                 
@@ -603,7 +608,12 @@ class REBELTrainer(Trainer):
                         perm = torch.randperm(rollouts[0].size(0))
                         rollouts = [r[perm] for r in rollouts]
                         for i in range(0, rollouts[0].size(0), self.config.batch_size):
+                            
+                            torch.cuda.synchronize()  # Synchronize before the step
+                            step_start_time = time.time()
+                    
                             batch_slice = [r[i:i+self.config.batch_size] for r in rollouts]
+                    
                             # Compute loss
                             loss, stats = self.rebel.compute_rebel_loss(batch_slice)
 
@@ -625,12 +635,21 @@ class REBELTrainer(Trainer):
                             self.optimizer.zero_grad()
                             
                             total_loss += loss.item()
+                            
+                            
+                            torch.cuda.synchronize()  # Synchronize after the step
+                            step_time = time.time() - step_start_time
+                    
                             self.global_step += 1
                 else:
                     # Random shuffle rollouts
                     perm = torch.randperm(rollouts[0].size(0))
                     rollouts = [r[perm] for r in rollouts]
                     for i in range(0, rollouts[0].size(0), self.config.batch_size):
+                        
+                        torch.cuda.synchronize()  # Synchronize before the step
+                        step_start_time = time.time()
+                            
                         batch_slice = [r[i:i+self.config.batch_size] for r in rollouts]
                         # Compute loss
                         loss, stats = self.rebel.compute_rebel_loss(batch_slice)
@@ -653,6 +672,10 @@ class REBELTrainer(Trainer):
                         self.optimizer.zero_grad()
                         
                         total_loss += loss.item()
+                        
+                        torch.cuda.synchronize()  # Synchronize after the step
+                        step_time = time.time() - step_start_time
+                            
                         self.global_step += 1
             
             if self.config.rebel.use_kl_ctl:
@@ -675,12 +698,17 @@ class REBELTrainer(Trainer):
                         if key not in self.metrics:
                             self.metrics[key] = []
                         self.metrics[key].append(value)
+                        
+                gpu_memory = get_gpu_memory_usage()
+                self.metrics['gpu_memory_usage'].append(gpu_memory)
+                self.log_scalar('gpu_memory_usage', gpu_memory, self.global_step)
                 
                 if self.global_step % self.config.log_steps == 0:
                     self.log_stats(epoch, self.global_step, loss.item(), stats)
                     self.save_metrics()
                     self.plot_metrics()
-                    self.plot_gpu_memory_usage(self.metrics['gpu_memory_usage'])
+                    print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
+                    print("Time per iteration: {:.4f} s".format(step_time))
         
             progress_bar.set_postfix({'loss': loss.item()})
         
