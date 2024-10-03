@@ -18,13 +18,13 @@ batch_size: 4
 val_split: null
 val_split_size: 0.1
 max_length: 1028
-response_length: 1028
+response_length: 728
 
 # Training Settings
 num_epochs: 10
 gradient_accumulation_steps: 4
 gradient_checkpointing: false
-learning_rate: 5.0e-7
+learning_rate: 1.0e-7
 weight_decay: 0.01
 warmup_steps: 100
 max_grad_norm: 1.0
@@ -73,7 +73,7 @@ deepspeed:
       warmup_num_steps: ${warmup_steps}
   gradient_clipping: ${max_grad_norm}
   fp16:
-    enabled: true
+    enabled: false
   zero_optimization:
     stage: 2
     offload_optimizer:
@@ -82,6 +82,7 @@ deepspeed:
     offload_param:
       device: cpu
       pin_memory: true
+    overlap_comm: true
 
 # Wandb Settings
 wandb:

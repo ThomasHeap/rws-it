@@ -24,3 +24,12 @@ def truncate_response(args, tokenizer, responses):
     mask = idxs >= trunc_idxs
     postprocessed_responses = t.where(mask, tokenizer.pad_token_id, responses[:, :response_length])
     return postprocessed_responses
+
+def get_gpu_memory_usage():
+    """
+    Returns the current GPU memory usage in Gb.
+    """
+    if t.cuda.is_available():
+        return t.cuda.memory_allocated() / 1e9
+    else:
+        return 0

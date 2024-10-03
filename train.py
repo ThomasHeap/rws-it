@@ -99,6 +99,7 @@ def train(config):
     else:
         data_collator = DataCollatorWithPadding(tokenizers['policy'], tokenizers.get('reward'), padding_side='left')
     
+
     train_dataloader, eval_dataloader = prepare_dataloaders(config, tokenized_datasets, data_collator)
 
     # Prepare model parameters
@@ -140,6 +141,12 @@ def train(config):
     if torch.distributed.get_rank() == 0:
         print(f"Final evaluation reward: {final_reward:.4f}")
         print(f"Final evaluation stats: {final_stats}")
+        
+        # Log max GPU memory usage
+        max_gpu_memory = max(trainer.metrics['gpu_memory_usage'])
+        print(f"Max GPU memory usage: {max_gpu_memory:.2f} MB")
+        if config.wandb.use_wandb:
+            wandb.log({"max_gpu_memory_usage": max_gpu_memory})
 
     # Save final model
     if torch.distributed.get_rank() == 0:
