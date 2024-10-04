@@ -56,6 +56,18 @@ eval_length_penalty: 1.0
 eval_response_length: 512
 eval_do_sample: true
 
+# Optimizer Settings
+optimizer:
+  name: "adamw"
+  beta1: 0.9
+  beta2: 0.999
+  eps: 1e-8
+
+# Scheduler Settings
+scheduler:
+  name: "cosine"
+  num_cycles: 1
+  
 # LoRA Settings
 lora:
   r: 8
@@ -93,7 +105,7 @@ debug:
   enabled: false
   print_frequency: 10  # Print debug info every 10 steps
 
-use_deepspeed: true
+use_deepspeed: False
 # DeepSpeed Settings
 deepspeed:
   train_micro_batch_size_per_gpu: ${batch_size}

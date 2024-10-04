@@ -21,7 +21,7 @@ from .utils import get_gpu_memory_usage
 class Trainer:
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler, model_engine):
+                 optimizer, lr_scheduler, model_engine=None, accelerator=None):
         self.config = config
         self.models = models
         self.tokenizers = tokenizers
@@ -30,6 +30,7 @@ class Trainer:
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.model_engine = model_engine
+        self.accelerator = accelerator
         
         self.global_step = 0
         
@@ -71,8 +72,11 @@ class Trainer:
         # Load gold reward model if keep_loaded is True
         if self.config.eval_keep_gold_model_loaded:
             self.load_gold_reward_model()
-            
-        self.params_require_grad = any(p.requires_grad for p in self.model_engine.module.parameters())
+        
+        if self.config.use_deepspeed:
+            self.params_require_grad = any(p.requires_grad for p in self.model_engine.module.parameters())
+        else:
+            self.params_require_grad = any(p.requires_grad for p in self.models['policy'].parameters())
         if not self.params_require_grad:
             print("Warning: None of the model parameters require gradients. Training may not have any effect.")
         
