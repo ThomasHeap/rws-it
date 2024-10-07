@@ -86,7 +86,8 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
         quantization_config=bnb_config, 
         cache_dir=config.cache_dir,
         use_cache=False,  # Set use_cache to False for causal language models
-        device_map="auto"
+        device_map="auto",
+        attn_implementation="flash_attention_2"
     )
     policy = prepare_model_for_kbit_training(policy)
     policy_tokenizer = AutoTokenizer.from_pretrained(

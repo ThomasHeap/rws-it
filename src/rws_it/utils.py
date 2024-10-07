@@ -14,10 +14,10 @@ def first_true_indices(bools, dtype=t.long):
 
 def truncate_response(args, tokenizer, responses):
     """
-    Truncates responses to the maximum length specified in args.task.response_length
+    Truncates responses to the maximum length specified in args.response_length
     """
     trunc_idxs = first_true_indices(responses == tokenizer.eos_token_id).unsqueeze(-1)
-    response_length = min(args.task.response_length, responses.size(1))
+    response_length = min(args.response_length, responses.size(1))
     new_size = [1] * (len(responses.size()) - 1) + [response_length]
     idxs = t.arange(response_length, device=responses.device).view(*new_size)
 

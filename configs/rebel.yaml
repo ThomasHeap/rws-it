@@ -16,4 +16,4 @@ rebel:
   reward_scale: 1000
   penalty_reward_value: -4
 
-
+eval_num_samples: 8

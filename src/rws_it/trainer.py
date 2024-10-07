@@ -1,8 +1,6 @@
 import torch
 from tqdm import tqdm
 from typing import Dict, Any
-import wandb
-from torch.utils.tensorboard import SummaryWriter
 import json
 import os
 import time
@@ -10,18 +8,19 @@ import matplotlib.pyplot as plt
 from .rebel import REBEL
 from .rws_it import RWSIT
 from .dpo import DPO
+from .rebel import REBEL
 import random
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from accelerate import Accelerator
 import datetime
 from pathlib import Path
-import deepspeed
 from omegaconf import OmegaConf
 from .utils import get_gpu_memory_usage
 
 class Trainer:
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler, model_engine=None, accelerator=None):
+                 optimizer, lr_scheduler, accelerator: Accelerator):
         self.config = config
         self.models = models
         self.tokenizers = tokenizers
@@ -29,9 +28,9 @@ class Trainer:
         self.eval_dataloader = eval_dataloader
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
-        self.model_engine = model_engine
         self.accelerator = accelerator
         
+        self.device = accelerator.device
         self.global_step = 0
         
         # Create time-stamped output directory
@@ -43,25 +42,18 @@ class Trainer:
         with open(self.output_dir / "config.json", "w") as f:
             json.dump(OmegaConf.to_container(config, resolve=True), f, indent=2)
         
-        self.use_wandb = config.wandb.use_wandb
-        if self.use_wandb:
-            wandb.init(project=config.wandb.project, config=OmegaConf.to_container(config, resolve=True), dir=str(self.output_dir))
-        
-        self.use_tensorboard = config.tensorboard.use_tensorboard
-        if self.use_tensorboard:
-            self.writer = SummaryWriter(log_dir=self.output_dir / "tensorboard")
         
         self.log_dir = self.output_dir / "logs"
-        self.log_dir.mkdir(exist_ok=True)
+        if accelerator.is_main_process:
+            self.log_dir.mkdir(exist_ok=True)
         
         self.metrics = {
             'train_loss': [],
             'time_per_iter': [],
             'eval_gold_reward': [],
-            'eval_non_gold_reward': []
+            'eval_non_gold_reward': [],
+            'gpu_memory_usage': []
         }
-        
-        self.metrics['gpu_memory_usage'] = []
         
         self.start_time = time.time()
 
@@ -69,24 +61,19 @@ class Trainer:
         self.gold_reward_model = None
         self.gold_reward_tokenizer = None
 
+        # Prepare everything with accelerator
+        self.models['policy'], self.optimizer, self.train_dataloader, self.eval_dataloader, self.lr_scheduler = accelerator.prepare(
+            self.models['policy'], self.optimizer, self.train_dataloader, self.eval_dataloader, self.lr_scheduler
+        )
+
         # Load gold reward model if keep_loaded is True
         if self.config.eval_keep_gold_model_loaded:
             self.load_gold_reward_model()
-        
-        if self.config.use_deepspeed:
-            self.params_require_grad = any(p.requires_grad for p in self.model_engine.module.parameters())
-        else:
-            self.params_require_grad = any(p.requires_grad for p in self.models['policy'].parameters())
-        if not self.params_require_grad:
-            print("Warning: None of the model parameters require gradients. Training may not have any effect.")
-        
-        # Check if we're using distributed training
-        self.is_distributed = isinstance(self.model_engine, torch.nn.parallel.DistributedDataParallel) or \
-                              hasattr(self.model_engine, 'module')
 
     def load_gold_reward_model(self):
-        self.gold_reward_model = AutoModelForSequenceClassification.from_pretrained(self.config.gold_reward_model_id).to(self.model_engine.device)
+        self.gold_reward_model = AutoModelForSequenceClassification.from_pretrained(self.config.gold_reward_model_id).to(self.device)
         self.gold_reward_tokenizer = AutoTokenizer.from_pretrained(self.config.gold_reward_model_id)
+        self.gold_reward_model = self.accelerator.prepare(self.gold_reward_model)
 
     def unload_gold_reward_model(self):
         del self.gold_reward_model
@@ -95,113 +82,47 @@ class Trainer:
         self.gold_reward_model = None
         self.gold_reward_tokenizer = None
 
-    def is_main_process(self):
-        if self.is_distributed:
-            return torch.distributed.get_rank() == 0
-        return True
     
     def train(self):
         for epoch in range(self.config.num_epochs):
-            if self.config.use_deepspeed:
-                self.train_epoch_deepspeed(epoch)
-            else:
-                self.train_epoch(epoch)
+            self.train_epoch(epoch)
             self.save_checkpoint(f"checkpoint_epoch_{epoch}")
 
-    def train_epoch_deepspeed(self, epoch):
-        self.model_engine.train()
-        total_loss = 0
-        
-        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.is_main_process())
-        for step, batch in enumerate(progress_bar):
-            batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
-
-            torch.cuda.synchronize()  # Synchronize before the step
-            step_start_time = time.time()
-                    
-            # Forward pass
-            loss, stats = self.compute_loss(batch)
-
-            # Backward pass
-            self.model_engine.backward(loss)
-
-            # Optimizer step
-            self.model_engine.step()
-            
-            total_loss += loss.item()
-            
-            torch.cuda.synchronize()  # Synchronize after the step
-            step_time = time.time() - step_start_time
-            
-            if self.config.eval and self.global_step % self.config.eval_steps == 0:
-                _,_,eval_stats = self.evaluate()
-                for key, value in eval_stats.items():
-                    if key not in self.metrics:
-                        self.metrics[key] = []
-                    self.metrics[key].append(value)
-                self.model_engine.train()
-                
-            if self.is_main_process():
-                self.metrics['train_loss'].append(loss.item())
-                self.metrics['time_per_iter'].append(step_time)
-                
-                for key, value in stats.items():
-                    if key not in self.metrics:
-                        self.metrics[key] = []
-                    self.metrics[key].append(value)
-                    
-                # Log GPU memory usage
-                gpu_memory = get_gpu_memory_usage()
-                self.metrics['gpu_memory_usage'].append(gpu_memory)
-                self.log_scalar('gpu_memory_usage', gpu_memory, self.global_step)
-                
-                if self.global_step % self.config.log_steps == 0:
-                    self.log_stats(epoch, step, loss.item(), stats)
-                    self.save_metrics()
-                    self.plot_metrics()
-                    print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
-                    print("Time per iteration: {:.4f} s".format(step_time))
-            
-            progress_bar.set_postfix({'loss': loss.item()})
-            self.global_step += 1
-
-        avg_loss = total_loss / len(self.train_dataloader)
-        if self.is_main_process():
-            print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
-
     def train_epoch(self, epoch):
-        self.models['policy'].train()
+        
         total_loss = 0
         
         progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.accelerator.is_local_main_process)
         for step, batch in enumerate(progress_bar):
+            self.models['policy'].train()
             # Check if gradient accumulation is enabled
             if self.config.use_gradient_accumulation:
                 with self.accelerator.accumulate(self.models['policy']):
-                    
                     torch.cuda.synchronize()  # Synchronize before the step
                     step_start_time = time.time()
-                    
                     loss, stats = self.compute_loss(batch)
-                    
                     self.accelerator.backward(loss)
                     
                     if self.accelerator.sync_gradients:
                         self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
-                    
-                    self.optimizer.step()
-                    self.lr_scheduler.step()
-                    self.optimizer.zero_grad()
+                        
+                    if self.global_step % self.config.gradient_accumulation_steps == 0:
+                        self.optimizer.step()
+                        self.lr_scheduler.step()
+                        self.optimizer.zero_grad()
             else:
                 # If gradient accumulation is disabled, perform regular training step
                 torch.cuda.synchronize()  # Synchronize before the step
                 step_start_time = time.time()
                 loss, stats = self.compute_loss(batch)
                 self.accelerator.backward(loss)
-                self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
-                self.optimizer.step()
-                self.lr_scheduler.step()
-                self.optimizer.zero_grad()
+                if self.accelerator.sync_gradients:
+                    self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
+                    
+                if self.global_step % self.config.gradient_accumulation_steps == 0:
+                    self.optimizer.step()
+                    self.lr_scheduler.step()
+                    self.optimizer.zero_grad()
             
             total_loss += loss.item()
             
@@ -223,30 +144,26 @@ class Trainer:
             
             # Run evaluation every eval_steps
             if self.config.eval and self.global_step % self.config.eval_steps == 0:
-                self.models['policy'].eval()
-                _,_,eval_stats = self.evaluate()
-                for key, value in eval_stats.items():
-                    if key not in self.metrics:
-                        self.metrics[key] = []
-                    self.metrics[key].append(value)
-                self.models['policy'].train()
+                self.evaluate()
+                self.models['policy'].train()  # Set model back to training mode
+                
                     
             if self.accelerator.is_main_process:
-                self.metrics['train_loss'].append(loss.item())
                 self.metrics['time_per_iter'].append(step_time)
+                self.metrics['train_loss'].append(loss.item())
                 
                 for key, value in stats.items():
                     if key not in self.metrics:
                         self.metrics[key] = []
                     self.metrics[key].append(value)
-                    
+                
+                
                 # Log GPU memory usage
                 gpu_memory = get_gpu_memory_usage()
                 self.metrics['gpu_memory_usage'].append(gpu_memory)
-                self.log_scalar('gpu_memory_usage', gpu_memory, self.global_step)
                 
-                if self.global_step % self.config.log_steps == 0:
-                    self.log_stats(epoch, step, loss.item(), stats)
+                
+                if self.global_step % self.config.eval_steps == 0:
                     self.save_metrics()
                     self.plot_metrics()
                     print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
@@ -255,53 +172,72 @@ class Trainer:
             progress_bar.set_postfix({'loss': loss.item()})
             self.global_step += 1
 
+            
+                    
         avg_loss = total_loss / len(self.train_dataloader)
-        if self.is_main_process():
-            print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
+        self.accelerator.print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
 
-        
     def evaluate(self):
-        self.model_engine.eval()
+        self.models['policy'].eval()
         total_gold_reward = 0
         total_non_gold_reward = 0
-        eval_stats = {}
         
+        # Load gold reward model if it's not kept loaded
         if not self.config.eval_keep_gold_model_loaded:
             self.load_gold_reward_model()
         
+        # Subsample the evaluation dataset
         eval_subset = self.subsample_eval_data()
         
         with torch.no_grad():
-            for batch in tqdm(eval_subset, desc="Evaluating"):
-                responses = self.generate_responses(batch)
-                gold_rewards, non_gold_rewards = self.compute_rewards(batch, responses)
+            for batch in tqdm(eval_subset, desc="Evaluating", disable=not self.accelerator.is_local_main_process):
+                # if method is rws-it or rebel generate num_samples responses
+                responses = []
+                
+                #copy batch eval_num_samples times
+                sample_batch = {k: v.repeat(self.config.eval_num_samples, 1) for k, v in batch.items()}
+                # for _ in range(self.config.eval_num_samples):
+                #     responses.append(self.generate_responses(batch))
+                # responses = torch.cat(responses, dim=0)
+                responses = self.generate_responses(sample_batch)
+
+                
+                gold_rewards, non_gold_rewards = self.compute_rewards(sample_batch, responses)
+                
+                # for each sample only keep the best response according to gold reward
+                #reshape rewards to (num_samples, batch_size)
+                gold_rewards = gold_rewards.view(self.config.eval_num_samples, self.config.eval_batch_size, -1)
+                non_gold_rewards = non_gold_rewards.view(self.config.eval_num_samples, self.config.eval_batch_size, -1)
+                
+                #pick the best response for each sample according to non-gold reward
+                best_idx = torch.argmax(non_gold_rewards, dim=0)
+                gold_rewards = gold_rewards[best_idx, torch.arange(gold_rewards.size(1))]
+                non_gold_rewards = non_gold_rewards[best_idx, torch.arange(non_gold_rewards.size(1))]
+                
                 total_gold_reward += gold_rewards.sum().item()
                 total_non_gold_reward += non_gold_rewards.sum().item()
                 
-                stats = self.collect_eval_stats(batch, responses, gold_rewards, non_gold_rewards)
-                for key, value in stats.items():
-                    if key not in eval_stats:
-                        eval_stats[key] = []
-                    eval_stats[key].extend(value)
+                # stats = self.collect_eval_stats(batch, responses, gold_rewards, non_gold_rewards)
+                # for key, value in stats.items():
+                #     if key not in eval_stats:
+                #         eval_stats[key] = []
+                #     eval_stats[key].extend(value)
         
         avg_gold_reward = total_gold_reward / len(eval_subset.dataset)
         avg_non_gold_reward = total_non_gold_reward / len(eval_subset.dataset)
-        print(f"Average evaluation gold reward: {avg_gold_reward:.4f}")
-        print(f"Average evaluation non-gold reward: {avg_non_gold_reward:.4f}")
+        self.accelerator.print(f"Average evaluation gold reward: {avg_gold_reward:.4f}")
+        self.accelerator.print(f"Average evaluation non-gold reward: {avg_non_gold_reward:.4f}")
         
-        self.log_scalar('eval_gold_reward', avg_gold_reward, self.global_step)
-        self.log_scalar('eval_non_gold_reward', avg_non_gold_reward, self.global_step)
-        self.metrics['eval_gold_reward'].append(avg_gold_reward)
-        self.metrics['eval_non_gold_reward'].append(avg_non_gold_reward)
+        if self.accelerator.is_main_process:
+            self.metrics['eval_gold_reward'].append(avg_gold_reward)
+            self.metrics['eval_non_gold_reward'].append(avg_non_gold_reward)
+            
         
-        for key, values in eval_stats.items():
-            avg_value = sum(values) / len(values)
-            self.log_scalar(f'eval_{key}', avg_value, self.global_step)
-        
+        # Unload gold reward model if it's not kept loaded
         if not self.config.eval_keep_gold_model_loaded:
             self.unload_gold_reward_model()
-        
-        return avg_gold_reward, avg_non_gold_reward, eval_stats
+            
+        self.models['policy'].train()
 
     def subsample_eval_data(self):
         if hasattr(self.config, 'eval_subsample_size'):
@@ -313,11 +249,9 @@ class Trainer:
             return self.eval_dataloader
 
     def generate_responses(self, batch):
-        self.model_engine.eval()
-        
-        responses = self.model_engine.module.generate(
-            input_ids=batch['prompt_policy_input_ids'].to(self.model_engine.device),
-            attention_mask=batch['prompt_policy_attention_mask'].to(self.model_engine.device),
+        responses = self.models['policy'].generate(
+            input_ids=batch['prompt_policy_input_ids'],
+            attention_mask=batch['prompt_policy_attention_mask'],
             max_new_tokens=self.config.eval_response_length,
             num_beams=self.config.eval_num_beams,
             do_sample=self.config.eval_do_sample,
@@ -329,6 +263,7 @@ class Trainer:
             early_stopping=True
         )
         
+        # Remove the prompt from the responses
         prompt_length = batch['prompt_policy_input_ids'].shape[1]
         responses = responses[:, prompt_length:]
         
@@ -339,18 +274,18 @@ class Trainer:
         responses_text = self.tokenizers['policy'].batch_decode(responses, skip_special_tokens=True)
         inputs = [f"{prompt} {response}" for prompt, response in zip(prompts, responses_text)]
 
-        inputs_gold = self.gold_reward_tokenizer(inputs, return_tensors="pt", padding=True, truncation=True).to(self.model_engine.device)
+        inputs_gold = self.gold_reward_tokenizer(inputs, return_tensors="pt", padding=True, truncation=True).to(self.device)
         if 'reward' in self.tokenizers:
-            inputs = self.tokenizers['reward'](inputs, return_tensors="pt", padding=True, truncation=True).to(self.model_engine.device)
+            inputs = self.tokenizers['reward'](inputs, return_tensors="pt", padding=True, truncation=True).to(self.device)
 
         with torch.no_grad():
             rewards_gold = self.gold_reward_model(**inputs_gold).logits.squeeze(-1)
             if 'reward' in self.tokenizers:
-                rewards_train = self.models['reward'](**inputs).logits.squeeze(-1)
+                rewards = self.models['reward'](**inputs).logits.squeeze(-1)
             else:
-                rewards_train = torch.zeros_like(rewards_gold)
+                rewards = torch.zeros_like(rewards_gold)
 
-        return rewards_gold, rewards_train
+        return rewards_gold, rewards
 
     def collect_eval_stats(self, batch, responses, gold_rewards, non_gold_rewards):
         return {
@@ -363,40 +298,16 @@ class Trainer:
         raise NotImplementedError("Subclasses must implement compute_loss method")
 
     def calculate_additional_stats(self, **kwargs):
-        stats = {}
-        for key, value in kwargs.items():
-            if isinstance(value, torch.Tensor):
-                stats.update({
-                    f'{key}_std': torch.std(value).item(),
-                    f'{key}_min': torch.min(value).item(),
-                    f'{key}_max': torch.max(value).item(),
-                })
-        return stats
-
-    def log_stats(self, epoch, step, loss, stats):
-        print(f"Epoch {epoch+1}, Step {step}, Loss: {loss:.4f}")
-        self.log_scalar('train/loss', loss, self.global_step)
-        
-        for key, value in stats.items():
-            if isinstance(value, (int, float)):
-                self.log_scalar(f'train/{key}', value, self.global_step)
-        
-        # Log histograms
-        for key, value in stats.items():
-            if isinstance(value, torch.Tensor) and value.ndim == 1:
-                if self.use_wandb:
-                    wandb.log({
-                        f"train/{key}_hist": wandb.Histogram(value.cpu().numpy()),
-                    }, step=self.global_step)
-                
-                if self.use_tensorboard:
-                    self.writer.add_histogram(f'train/{key}_hist', value.cpu(), self.global_step)
-
-    def log_scalar(self, name, value, step):
-        if self.use_wandb:
-            wandb.log({name: value}, step=step)
-        if self.use_tensorboard:
-            self.writer.add_scalar(name, value, step)
+            stats = {}
+            for key, value in kwargs.items():
+                if isinstance(value, torch.Tensor):
+                    stats.update({
+                        f'{key}_std': torch.std(value).item(),
+                        f'{key}_min': torch.min(value).item(),
+                        f'{key}_max': torch.max(value).item(),
+                    })
+            return stats
+    
 
     def save_metrics(self):
         with open(self.log_dir / 'metrics.json', 'w') as f:
@@ -406,7 +317,8 @@ class Trainer:
         metrics_to_plot = [
             'train_loss', 'eval_gold_reward', 'eval_non_gold_reward', 'learning_rate',
             'mean_reward', 'mean_score', 'mean_kl',
-            'kl_coef', 'reward_std', 'score_std', 'kl_std', 'time_per_iter', 'chosen_rewards', 'rejected_rewards'
+            'kl_coef', 'reward_std', 'score_std', 'kl_std', 'time_per_iter', 'chosen_rewards', 'rejected_rewards',
+            'weight_entropy'
         ]
         
         metrics_to_plot = [m for m in metrics_to_plot if m in self.metrics and len(self.metrics[m]) > 0]
@@ -439,17 +351,19 @@ class Trainer:
             ax.plot(x, values)
             ax.set_title(metric)
             ax.set_xlabel('Steps')
-            ax.set_ylabel('Value')
+            ax.set_ylabel(f'{metric}')
+            #rotate y_label
+            plt.setp(ax.get_xticklabels(), rotation=90)
 
         for i in range(n_metrics, len(axs)):
             fig.delaxes(axs[i])
 
+        # title with method
+        fig.suptitle(self.config.method)
         plt.tight_layout()
         plt.savefig(f"{self.log_dir}/metrics_plot.png")
         plt.close()
 
-        if self.use_wandb:
-            wandb.log({"metrics_plot": wandb.Image(f"{self.log_dir}/metrics_plot.png")}, step=self.global_step)
 
     def plot_gpu_memory_usage(self, values):
             plt.figure(figsize=(10, 5))
@@ -461,150 +375,77 @@ class Trainer:
             plt.close()
         
     def save_checkpoint(self, name):
-        self.model_engine.save_checkpoint(self.output_dir, name)
+        checkpoint = {
+            'policy_state_dict': self.models['policy'].state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(),
+            'config': self.config
+        }
+        torch.save(checkpoint, self.output_dir / f"{name}.pt")
         print(f"Checkpoint saved: {name}")
 
     def load_checkpoint(self, path):
-        _, client_state = self.model_engine.load_checkpoint(path)
+        checkpoint = torch.load(path)
+        self.models['policy'].load_state_dict(checkpoint['policy_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         print(f"Checkpoint loaded: {path}")
-        return client_state
 
     def close(self):
-        if self.use_tensorboard:
-            self.writer.close()
         self.save_metrics()
         self.plot_metrics()
-        if self.use_wandb:
-            wandb.finish()
+
+        
+
 
 class RWSITTrainer(Trainer):
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler, model_engine):
+                 optimizer, lr_scheduler, accelerator):
         super().__init__(config, models, tokenizers, train_dataloader, eval_dataloader, 
-                         optimizer, lr_scheduler, model_engine)
+                         optimizer, lr_scheduler, accelerator)
         self.rwsit = RWSIT(config, models, tokenizers)
 
     def compute_loss(self, batch):
         loss, stats = self.rwsit.compute_loss(batch)
         return loss, {'reward': stats['mean_reward']}
+    
+
 
 class DPOTrainer(Trainer):
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler, model_engine):
+                 optimizer, lr_scheduler, accelerator):
         super().__init__(config, models, tokenizers, train_dataloader, eval_dataloader, 
-                         optimizer, lr_scheduler, model_engine)
+                         optimizer, lr_scheduler, accelerator)
         self.dpo = DPO(config, models, tokenizers)
 
     def compute_loss(self, batch):
         return self.dpo.compute_loss(batch)
 
+
 class REBELTrainer(Trainer):
     def __init__(self, config: Dict[str, Any], models: Dict[str, torch.nn.Module], 
                  tokenizers: Dict[str, Any], train_dataloader, eval_dataloader, 
-                 optimizer, lr_scheduler, model_engine):
+                 optimizer, lr_scheduler, accelerator):
         super().__init__(config, models, tokenizers, train_dataloader, eval_dataloader, 
-                         optimizer, lr_scheduler, model_engine)
+                         optimizer, lr_scheduler, accelerator)
         self.rebel = REBEL(config, models, tokenizers)
-
-    def train_epoch_deepspeed(self, epoch):
-        self.model_engine.train()
-        total_loss = 0
-        
-        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.is_main_process())
-        
-        
-        for step, batch in enumerate(progress_bar):
-            batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
-
-            # Generate rollouts
-            rollouts = self.rebel.collect_rollouts(batch)
-
-            for _ in range(self.config.rebel.noptepochs):
-                # Random shuffle rollouts
-                perm = torch.randperm(rollouts[0].size(0))
-                rollouts = [r[perm] for r in rollouts]
-                for i in range(0, rollouts[0].size(0), self.config.batch_size):
-                    
-                    torch.cuda.synchronize()  # Synchronize before the step
-                    step_start_time = time.time()
-                    
-                    batch_slice = [r[i:i+self.config.batch_size] for r in rollouts]
-                    # Compute loss
-                    loss, stats = self.rebel.compute_rebel_loss(batch_slice)
-
-                    # Calculate additional statistics
-                    additional_stats = self.calculate_additional_stats(
-                        scores=stats['mean_score'],
-                        rewards=stats['mean_reward'],
-                        kl=stats['kl_coef']
-                    )
-                    stats.update(additional_stats)
-                    
-                    # Backward pass
-                    self.model_engine.backward(loss)
-
-                    # Optimizer step
-                    self.model_engine.step()
-                    
-                    total_loss += loss.item()
-                    
-                    torch.cuda.synchronize()  # Synchronize after the step
-                    step_time = time.time() - step_start_time
-                    self.global_step += 1
-                
-                    if self.config.rebel.use_kl_ctl:
-                        self.rebel.update_kl_controller(stats['mean_kl'], self.config.batch_size)
-                    
-                    if self.config.eval and self.global_step % self.config.eval_steps == 0:
-                        _,_,eval_stats = self.evaluate()
-                        for key, value in eval_stats.items():
-                            if key not in self.metrics:
-                                self.metrics[key] = []
-                            self.metrics[key].append(value)
-                        self.model_engine.train()
-                        
-                        
-                    if self.is_main_process():
-                        self.metrics['train_loss'].append(loss.item())
-                        self.metrics['time_per_iter'].append(step_time)
-                        
-                        for key, value in stats.items():
-                            if isinstance(value, (int, float)):
-                                if key not in self.metrics:
-                                    self.metrics[key] = []
-                                self.metrics[key].append(value)
-                        
-                        gpu_memory = get_gpu_memory_usage()
-                        self.metrics['gpu_memory_usage'].append(gpu_memory)
-                        self.log_scalar('gpu_memory_usage', gpu_memory, self.global_step)
-                        
-                        if self.global_step % self.config.log_steps == 0:
-                            self.log_stats(epoch, self.global_step, loss.item(), stats)
-                            self.save_metrics()
-                            self.plot_metrics()
-                            print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
-                            print("Time per iteration: {:.4f} s".format(step_time))
-                
-                    progress_bar.set_postfix({'loss': loss.item()})
-                
-        
-            avg_loss = total_loss / len(self.train_dataloader)
-            if self.is_main_process():
-                print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
 
     def train_epoch(self, epoch):
         self.models['policy'].train()
         total_loss = 0
         
-        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}", disable=not self.accelerator.is_local_main_process)
+        progress_bar = tqdm(self.train_dataloader, desc=f"Epoch {epoch+1}")
         for step, batch in enumerate(progress_bar):
-            batch = {k: v.to(self.model_engine.device) for k, v in batch.items()}
-
+            self.models['policy'].train()
+            torch.cuda.synchronize()
+            step_start_time = time.time()
+            
+            batch = {k: v.to(self.device) for k, v in batch.items()}
+            
             # Generate rollouts
-            rollouts = self.rebel.collect_rollouts(batch)
-
+            rollouts = self.generate_rollouts(batch)
+            
+            # Perform multiple training steps on the collected rollouts
             for _ in range(self.config.rebel.noptepochs):
                 if self.config.use_gradient_accumulation:
                     with self.accelerator.accumulate(self.models['policy']):
@@ -686,15 +527,12 @@ class REBELTrainer(Trainer):
                 self.rebel.update_kl_controller(stats['mean_kl'], self.config.batch_size)
             
             if self.config.eval and self.global_step % self.config.eval_steps == 0:
-                _,_,eval_stats = self.evaluate()
-                for key, value in eval_stats.items():
-                    if key not in self.metrics:
-                        self.metrics[key] = []
-                    self.metrics[key].append(value)
-                self.model_engine.train()
+                self.evaluate()
+
+                self.models['policy'].train()
                 
                 
-            if self.is_main_process():
+            if self.accelerator.is_main_process:
                 self.metrics['train_loss'].append(loss.item())
                 
                 for key, value in stats.items():
@@ -705,14 +543,12 @@ class REBELTrainer(Trainer):
                         
                 gpu_memory = get_gpu_memory_usage()
                 self.metrics['gpu_memory_usage'].append(gpu_memory)
-                self.log_scalar('gpu_memory_usage', gpu_memory, self.global_step)
                 
-                if self.global_step % self.config.log_steps == 0:
-                    self.log_stats(epoch, self.global_step, loss.item(), stats)
+                if self.global_step % self.config.eval_steps == 0:
                     self.save_metrics()
                     self.plot_metrics()
-                    print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
-                    print("Time per iteration: {:.4f} s".format(step_time))
+                    self.accelerator.print(f"GPU Memory Usage: {gpu_memory:.4f} GB")
+                    self.accelerator.print("Time per iteration: {:.4f} s".format(step_time))
         
             progress_bar.set_postfix({'loss': loss.item()})
         
@@ -720,10 +556,10 @@ class REBELTrainer(Trainer):
         avg_loss = total_loss / len(self.train_dataloader)
         if self.is_main_process():
             print(f"Epoch {epoch+1} average loss: {avg_loss:.4f}")
-                
-        
+
+    @torch.no_grad()
     def generate_rollouts(self, batch):
-        self.model_engine.eval()
+        self.models['policy'].eval()
         
         rollouts = []
         for i in range(0, batch['prompt_policy_input_ids'].size(0), self.config.rebel.rollout_batch_size):
@@ -731,9 +567,10 @@ class REBELTrainer(Trainer):
             rollout = self.rebel.collect_rollouts(batch_slice)
             rollouts.append(rollout)
         
+        # Combine rollouts
         combined_rollouts = [torch.cat(r, dim=0) for r in zip(*rollouts)]
         
-        self.model_engine.train()
+        self.models['policy'].train()
         return combined_rollouts
 
     def compute_loss(self, rollouts):

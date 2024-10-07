@@ -58,6 +58,7 @@ class DPO:
         stats = {
             'chosen_rewards': chosen_rewards.mean().item(),
             'rejected_rewards': rejected_rewards.mean().item(),
+            'mean_diff': (chosen_rewards - rejected_rewards).mean().item(),
         }
 
         return loss, stats

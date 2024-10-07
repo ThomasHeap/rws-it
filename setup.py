@@ -21,6 +21,5 @@ setup(
         "omegaconf>=2.1.0",
         "tqdm>=4.62.0",
         "matplotlib",
-        "deepspeed"
     ],
 )

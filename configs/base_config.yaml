@@ -14,7 +14,6 @@ gold_reward_model_id: "Skywork/Skywork-Reward-Llama-3.1-8B"
 dataset_name: "tatsu-lab/alpaca_farm"
 dataset_config: "alpaca_instructions"
 train_split: 'sft'
-batch_size: 4
 val_split: null
 val_split_size: 0.1
 max_length: 1028
@@ -22,7 +21,9 @@ response_length: 728
 
 # Training Settings
 num_epochs: 10
-gradient_accumulation_steps: 4
+batch_size: 2
+use_gradient_accumulation: true
+gradient_accumulation_steps: 2
 gradient_checkpointing: false
 learning_rate: 1.0e-7
 weight_decay: 0.01
@@ -39,10 +40,9 @@ length_penalty: 1.0
 
 # Evaluation Settings
 eval: True
-eval_batch_size: 8
-eval_subsample_size: 200
-eval_steps: 100
-log_steps: 10
+eval_batch_size: 4
+eval_subsample_size: 4
+eval_steps: 300
 eval_dir: "outputs/${method}/eval"
 eval_keep_gold_model_loaded: True
 
@@ -55,10 +55,11 @@ eval_repetition_penalty: 1.2
 eval_length_penalty: 1.0
 eval_response_length: 512
 eval_do_sample: true
+eval_num_samples: 1
 
 # Optimizer Settings
 optimizer:
-  name: "adamw"
+  name: "adam8bit"
   beta1: 0.9
   beta2: 0.999
   eps: 1e-8
@@ -67,26 +68,6 @@ optimizer:
 scheduler:
   name: "cosine"
   num_cycles: 1
-  
-# LoRA Settings
-lora:
-  r: 8
-  alpha: 32
-  dropout: 0.05
-  target_modules: ["query_key_value", "xxx"]
-
-# Wandb Settings
-wandb:
-  use_wandb: false
-  project: "instruction_tuning"
-  entity: "your_entity"
-  run_name: "${method}_run"
-  log_model: "all"
-
-# TensorBoard Settings
-tensorboard:
-  use_tensorboard: true
-  log_dir: "logs/tensorboard/${method}"
 
 # Tokenizer Settings
 tokenizer:
@@ -99,37 +80,7 @@ use_gpu: true
 num_gpus: 1
 mixed_precision: "fp16"
 
-
 # Debugging Settings
 debug:
   enabled: false
   print_frequency: 10  # Print debug info every 10 steps
-
-use_deepspeed: False
-# DeepSpeed Settings
-deepspeed:
-  train_micro_batch_size_per_gpu: ${batch_size}
-  gradient_accumulation_steps: ${gradient_accumulation_steps}
-  optimizer:
-    type: AdamW
-    params:
-      lr: ${learning_rate}
-      betas: [0.9, 0.999]
-      eps: 1e-8
-      weight_decay: ${weight_decay}
-  scheduler:
-    type: WarmupCosineLR
-    params:
-      warmup_num_steps: ${warmup_steps}
-  gradient_clipping: ${max_grad_norm}
-  fp16:
-    enabled: false
-  zero_optimization:
-    stage: 2
-    offload_optimizer:
-      device: cpu
-      pin_memory: true
-    offload_param:
-      device: cpu
-      pin_memory: true
-    overlap_comm: true
