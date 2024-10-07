@@ -99,7 +99,7 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
 
     # Set up LoRA for policy model
     lora_config = LoraConfig(
-        r=8,
+        r=4,
         lora_alpha=32,
         target_modules=["query_key_value", "xxx"],
         lora_dropout=0.05,
@@ -122,6 +122,7 @@ def get_models(config: Dict) -> Tuple[Dict[str, torch.nn.Module], Dict[str, Auto
             config.reward_model_id, 
             quantization_config=bnb_config, 
             cache_dir=config.cache_dir,
+            torch_dtype=torch.bfloat16
             # use_cache is not applicable for DebertaV2ForSequenceClassification
         )
         reward_model = prepare_model_for_kbit_training(reward_model)

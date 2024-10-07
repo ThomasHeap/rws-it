@@ -103,10 +103,11 @@ class Trainer:
                     loss, stats = self.compute_loss(batch)
                     self.accelerator.backward(loss)
                     
-                    if self.accelerator.sync_gradients:
-                        self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
+
                         
                     if self.global_step % self.config.gradient_accumulation_steps == 0:
+                        if self.accelerator.sync_gradients:
+                            self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
                         self.optimizer.step()
                         self.lr_scheduler.step()
                         self.optimizer.zero_grad()
@@ -116,10 +117,11 @@ class Trainer:
                 step_start_time = time.time()
                 loss, stats = self.compute_loss(batch)
                 self.accelerator.backward(loss)
-                if self.accelerator.sync_gradients:
-                    self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
+
                     
                 if self.global_step % self.config.gradient_accumulation_steps == 0:
+                    if self.accelerator.sync_gradients:
+                     self.accelerator.clip_grad_norm_(self.models['policy'].parameters(), self.config.max_grad_norm)
                     self.optimizer.step()
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad()

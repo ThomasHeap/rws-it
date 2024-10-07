@@ -16,12 +16,12 @@ dataset_config: "alpaca_instructions"
 train_split: 'sft'
 val_split: null
 val_split_size: 0.1
-max_length: 1028
-response_length: 728
+query_length: 1024
+response_length: 256
 
 # Training Settings
 num_epochs: 10
-batch_size: 2
+batch_size: 4
 use_gradient_accumulation: true
 gradient_accumulation_steps: 2
 gradient_checkpointing: false

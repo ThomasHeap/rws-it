@@ -19,7 +19,7 @@ def get_tokenized_datasets(datasets: Dataset, tokenizers: Dict[str, PreTrainedTo
     def tokenize_function(example, is_eval=False):
         policy_tokenizer = tokenizers['policy']
         gold_reward_tokenizer = tokenizers.get('gold_reward')
-        max_length = config.max_length
+        max_length = config.query_length
         
         result = {}
         

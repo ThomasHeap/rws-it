@@ -20,11 +20,13 @@ class RWSIT:
         rm_query = batch['prompt_reward_input_ids'].to(self.device)
         context_length = query.shape[1]
 
-        # Generate responses for all samples at once
-        query_responses = self._generate_response(query.repeat(self.config.rws_it.num_samples, 1), context_length).sequences
-        responses = query_responses[:, context_length:]
 
         with torch.no_grad():
+            # Generate responses for all samples at once
+            query_responses = self._generate_response(query.repeat(self.config.rws_it.num_samples, 1), context_length).sequences
+            responses = query_responses[:, context_length:]
+
+        
             ref_logprobs = self._compute_logprob(self.reference_model, query_responses, context_length, responses)
             reward_scores = self._compute_reward_scores(rm_query.repeat(self.config.rws_it.num_samples, 1), responses)
 
@@ -35,9 +37,10 @@ class RWSIT:
 
         # Reshape tensors for loss computation
         log_w_k = log_w_k.view(self.config.rws_it.num_samples, -1)
+        w_k = F.softmax(log_w_k, dim=0).detach()
         policy_logprobs = policy_logprobs.view(self.config.rws_it.num_samples, -1)
 
-        w_k = F.softmax(log_w_k, dim=0)
+        
         loss = -(w_k * policy_logprobs).sum(0).mean()
 
         stats = {
@@ -65,6 +68,7 @@ class RWSIT:
                 use_cache=True,  # Enable caching for faster generation
                 return_dict_in_generate=True
             )
+        
 
     @torch.amp.autocast('cuda')
     def _compute_logprob(self, model: PreTrainedModel, query_response: torch.Tensor, context_length: int, response: torch.Tensor) -> torch.Tensor:
