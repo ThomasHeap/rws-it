@@ -8,7 +8,8 @@ dpo:
   beta: 0.1
   reference_free: false
   loss_type: "sigmoid"  # Options: "sigmoid", "hinge", "ipo", "kto_pair", "bco_pair", "sppo_hard", "nca_pair", "robust"
-  padding_side: "right"
+  length_normalize: false  # true = average instead of summed response log-probs
+  label_smoothing: 0.0
 
 # Override any base settings if needed
 learning_rate: 5.0e-6

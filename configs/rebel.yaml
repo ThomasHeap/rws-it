@@ -13,7 +13,5 @@ rebel:
   kl_coef: 0.05
   whiten_rewards: true
   shift_mean: false
-  reward_scale: 1000
-  penalty_reward_value: -4
-
-eval_num_samples: 8
+  reward_scale: 10.0        # scores are divided by this; Skywork-V2 scores are O(10)
+  penalty_reward_value: -4  # score for responses that never emit EOS (after scaling)

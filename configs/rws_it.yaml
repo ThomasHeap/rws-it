@@ -6,9 +6,5 @@ method: "rws_it"
 
 rws_it:
   num_samples: 8
-  beta: 0.1
-  kl_coef: 0.05
-  use_adaptive_kl: false
-  penalty_reward_value: -4
-
-eval_num_samples: 8
+  beta: 0.1                 # target ∝ p_ref * exp(beta * r): KL strength is 1 / beta
+  penalty_reward_value: -4  # reward for responses that never emit EOS; null to disable

@@ -6,17 +6,32 @@ output_dir: "outputs/${method}"
 cache_dir: "../cache"
 
 # Model Settings
-policy_model_id: "tlc4418/pythia_1.4b_sft_policy"
-reward_model_id: "OpenAssistant/reward-model-deberta-v3-large-v2"
-gold_reward_model_id: "Skywork/Skywork-Reward-Llama-3.1-8B"
+policy_model_id: "Qwen/Qwen3-1.7B"                            # was tlc4418/pythia_1.4b_sft_policy
+reward_model_id: "Skywork/Skywork-Reward-V2-Qwen3-0.6B"       # proxy RM; was OpenAssistant/reward-model-deberta-v3-large-v2
+gold_reward_model_id: "Skywork/Skywork-Reward-V2-Llama-3.1-8B" # gold RM; was Skywork/Skywork-Reward-Llama-3.1-8B
+reference_model_id: null          # null: reference = policy with its LoRA adapter disabled
+load_in_4bit: true                # 4-bit (QLoRA) policy base weights
+attn_implementation: "sdpa"       # "flash_attention_2" if flash-attn is installed
+reward_load_in_4bit: false
+gold_reward_load_in_4bit: false   # true to fit the 8B gold RM on smaller GPUs
+reward_max_length: 1024           # max tokens (prompt + response) fed to the reward models
+reward_batch_size: 16             # reward model scoring chunk size
+
+# LoRA Settings
+lora:
+  r: 4
+  alpha: 32
+  dropout: 0.0                    # nonzero dropout makes training-time log-probs differ from the sampling policy
+  target_modules: "all-linear"
 
 # Data Settings
 dataset_name: "tatsu-lab/alpaca_farm"
 dataset_config: "alpaca_instructions"
+dataset_revision: "refs/convert/parquet"  # datasets>=4 cannot run the repo's loading script
 train_split: 'sft'
 val_split: null
 val_split_size: 0.1
-query_length: 1024
+query_length: 1024                # prompts longer than this (in tokens) are dropped
 response_length: 256
 
 # Training Settings
@@ -30,57 +45,41 @@ weight_decay: 0.01
 warmup_steps: 100
 max_grad_norm: 1.0
 
-# Training Generation Settings
-num_beams: 1
+# Training Generation Settings (RWS-IT / REBEL rollouts)
 temperature: 0.7
 top_k: 0
 top_p: 1.0
-repetition_penalty: 1.2
-length_penalty: 1.0
 
-# Evaluation Settings
+# Evaluation Settings (shared by every method, so results are comparable)
 eval: True
-eval_batch_size: 4
-eval_subsample_size: 4
+eval_dataset_config: "alpaca_farm_evaluation"  # AlpacaFarm's 805-prompt eval set; null = hold out val_split / val_split_size
+eval_split: "eval"
+eval_subsample_size: 200          # periodic evals: this fixed subset; the final eval uses the full set
+eval_batch_size: 8
 eval_steps: 300
-eval_dir: "outputs/${method}/eval"
+eval_dir: "outputs/${method}/eval"   # used by rws_it.evaluation.Evaluator (offline evaluation)
 eval_keep_gold_model_loaded: True
 
-# Evaluation Generation Settings
-eval_num_beams: 1
-eval_temperature: 0.7
-eval_top_k: 50
-eval_top_p: 25
-eval_repetition_penalty: 1.2
-eval_length_penalty: 1.0
+# Evaluation Generation Settings: pure sampling (no top-k/top-p/repetition penalty) so the KL estimate is exact
+eval_num_samples: 4               # samples per prompt: averaged for the main metrics; best-of-n reported separately
+eval_temperature: ${temperature}  # same tempered distribution the methods train against
 eval_response_length: 512
-eval_do_sample: true
-eval_num_samples: 1
 
 # Optimizer Settings
 optimizer:
-  name: "adam8bit"
+  name: "adam8bit"                # adamw | adam8bit | adafactor
   beta1: 0.9
   beta2: 0.999
-  eps: 1e-8
+  eps: 1.0e-8
 
-# Scheduler Settings
+# Scheduler Settings (any transformers.get_scheduler name: linear, cosine, constant_with_warmup, ...)
 scheduler:
   name: "cosine"
-  num_cycles: 1
-
-# Tokenizer Settings
-tokenizer:
-  padding_side: "left"
-  truncation_side: "right"
-  pad_token_as_eos_token: true
 
 # Hardware Settings
-use_gpu: true
-num_gpus: 1
-mixed_precision: "fp16"
+mixed_precision: "bf16"
 
 # Debugging Settings
 debug:
   enabled: false
-  print_frequency: 10  # Print debug info every 10 steps
+  print_frequency: 10  # write gradient norms every N steps

@@ -1,149 +1,131 @@
-import argparse
 import os
-from omegaconf import OmegaConf
-import torch
-from transformers import set_seed
-from datasets import load_dataset
-from accelerate import Accelerator
-from rws_it import get_models, get_tokenized_datasets, prepare_dataloaders, DataCollatorWithPadding, DPODataCollator, Trainer, REBELTrainer, RWSITTrainer, DPOTrainer
-import time 
-import socket
-import random
-import bitsandbytes as bnb
-os.environ['HF_HOME'] = '../cache/'
 
-# torch.backends.cuda.matmul.allow_tf32 = True
-# torch.backends.cudnn.allow_tf32 = True
+# Must be set before any Hugging Face library is imported to have an effect.
+os.environ.setdefault('HF_HOME', '../cache/')
+
+import argparse
+import math
+from pathlib import Path
+
+import torch
+from accelerate import Accelerator
+from omegaconf import OmegaConf
+from transformers import get_scheduler, set_seed
+
+from rws_it import (
+    DPOTrainer,
+    PaddingCollator,
+    REBELTrainer,
+    RWSITTrainer,
+    get_models,
+    get_tokenized_datasets,
+    load_datasets,
+    prepare_dataloaders,
+)
+from rws_it.trainer import rebel_minibatches_per_rollout
+
 
 def load_config(config_path, cli_overrides):
     config = OmegaConf.load(config_path)
     if 'defaults' in config:
-        base_config = OmegaConf.load(f'configs/{config.defaults[0]}.yaml')
-        config = OmegaConf.merge(base_config, config)
-    
-    # Apply CLI overrides
-    cli_config = OmegaConf.from_dotlist(cli_overrides)
-    config = OmegaConf.merge(config, cli_config)
-    
+        # Base configs are looked up next to the method config, not relative to the working directory.
+        base_path = Path(config_path).parent / f"{config.defaults[0]}.yaml"
+        config = OmegaConf.merge(OmegaConf.load(base_path), config)
+    config = OmegaConf.merge(config, OmegaConf.from_dotlist(cli_overrides))
     OmegaConf.resolve(config)
     return config
 
-def get_optimizer(model, config):
-    no_decay = ["bias", "LayerNorm.weight"]
-    optimizer_grouped_parameters = [
-        {
-            "params": [p for n, p in model.named_parameters() if not any(nd in n for nd in no_decay)],
-            "weight_decay": config.weight_decay,
-        },
-        {
-            "params": [p for n, p in model.named_parameters() if any(nd in n for nd in no_decay)],
-            "weight_decay": 0.0,
-        },
-    ]
-    if config.optimizer.name == "adamw":
-        return torch.optim.AdamW(optimizer_grouped_parameters, lr=config.learning_rate)
-    elif config.optimizer.name == "adafactor":
-        return torch.optim.Adafactor(optimizer_grouped_parameters, lr=config.learning_rate, scale_parameter=False, relative_step=False)
-    elif config.optimizer.name == "adam8bit":
-        return bnb.optim.Adam8bit(optimizer_grouped_parameters, lr=config.learning_rate)
-    else:
-        raise ValueError(f"Unsupported optimizer: {config.optimizer.name}")
 
-def get_parameter_groups(model):
-    no_decay = ["bias", "LayerNorm.weight"]
-    optimizer_grouped_parameters = [
-        {
-            "params": [p for n, p in model.named_parameters() if not any(nd in n for nd in no_decay) and p.requires_grad],
-            "weight_decay": 0.01,
-        },
-        {
-            "params": [p for n, p in model.named_parameters() if any(nd in n for nd in no_decay) and p.requires_grad],
-            "weight_decay": 0.0,
-        },
+def get_optimizer(model, config):
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim < 2 or "bias" in name or "norm" in name.lower():
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups = [
+        {"params": decay, "weight_decay": config.weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
     ]
-    return optimizer_grouped_parameters
+
+    opt = config.optimizer
+    lr = config.learning_rate
+    betas = (float(opt.beta1), float(opt.beta2))
+    eps = float(opt.eps)
+    if opt.name == "adamw":
+        return torch.optim.AdamW(groups, lr=lr, betas=betas, eps=eps)
+    if opt.name == "adam8bit":
+        import bitsandbytes as bnb
+        return bnb.optim.AdamW8bit(groups, lr=lr, betas=betas, eps=eps)
+    if opt.name == "adafactor":
+        return torch.optim.Adafactor(groups, lr=lr)
+    raise ValueError(f"Unsupported optimizer: {opt.name}")
+
+
+def num_optimizer_steps(config, train_dataloader, gradient_accumulation_steps):
+    micro_steps_per_epoch = len(train_dataloader)
+    if config.method == 'rebel':
+        micro_steps_per_epoch *= config.rebel.noptepochs * rebel_minibatches_per_rollout(config)
+    return config.num_epochs * math.ceil(micro_steps_per_epoch / gradient_accumulation_steps)
+
 
 def train(config):
-    # Set up accelerator
+    gradient_accumulation_steps = config.gradient_accumulation_steps if config.use_gradient_accumulation else 1
     accelerator = Accelerator(
-        gradient_accumulation_steps=config.gradient_accumulation_steps,
-        mixed_precision=config.mixed_precision
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        mixed_precision=config.mixed_precision,
     )
-
-    # Set seed for reproducibility
     set_seed(config.seed)
 
-    # Load models and tokenizers
     models, tokenizers = get_models(config)
 
-    # Prepare datasets
-    datasets = load_dataset(config.dataset_name, config.dataset_config, trust_remote_code=True, cache_dir=config.cache_dir)
-    tokenized_datasets = get_tokenized_datasets(datasets, tokenizers, config)
-
-    # Create data loaders
-    if config.method == 'dpo':
-        data_collator = DPODataCollator(tokenizers['policy'], config.max_length)
-    else:
-        data_collator = DataCollatorWithPadding(tokenizers['policy'], tokenizers.get('reward'), padding_side='left')
-    
-    train_dataloader, eval_dataloader = prepare_dataloaders(config, tokenized_datasets, data_collator)
-
-    # Initialize optimizer
-    optimizer = get_optimizer(models['policy'], config)
-
-    # Initialize learning rate scheduler
-    from transformers import get_linear_schedule_with_warmup
-    num_update_steps_per_epoch = len(train_dataloader) // config.gradient_accumulation_steps
-    num_training_steps = config.num_epochs * num_update_steps_per_epoch
-    lr_scheduler = get_linear_schedule_with_warmup(
-        optimizer, 
-        num_warmup_steps=config.warmup_steps, 
-        num_training_steps=num_training_steps
+    datasets, eval_dataset = load_datasets(config)
+    tokenized_datasets = get_tokenized_datasets(datasets, tokenizers, config, eval_dataset)
+    data_collator = PaddingCollator(tokenizers['policy'].pad_token_id, padding_side='left')
+    train_dataloader, eval_dataloader, final_eval_dataloader = prepare_dataloaders(
+        config, tokenized_datasets, data_collator
     )
 
-    # Initialize trainer
-    if config.method == 'rws_it':
-        trainer = RWSITTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator)
-    elif config.method == 'dpo':
-        trainer = DPOTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator)
-    elif config.method == 'rebel':
-        trainer = REBELTrainer(config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator)
-    else:
-        raise ValueError(f"Unsupported method: {config.method}")
+    optimizer = get_optimizer(models['policy'], config)
+    lr_scheduler = get_scheduler(
+        config.scheduler.name,
+        optimizer=optimizer,
+        num_warmup_steps=config.warmup_steps,
+        num_training_steps=num_optimizer_steps(config, train_dataloader, gradient_accumulation_steps),
+    )
 
-    # Start training
+    trainer_classes = {'rws_it': RWSITTrainer, 'dpo': DPOTrainer, 'rebel': REBELTrainer}
+    if config.method not in trainer_classes:
+        raise ValueError(f"Unsupported method: {config.method}")
+    trainer = trainer_classes[config.method](
+        config, models, tokenizers, train_dataloader, eval_dataloader, optimizer, lr_scheduler, accelerator,
+        final_eval_dataloader=final_eval_dataloader,
+    )
+
     trainer.train()
 
-    # Final evaluation
-    final_reward, final_stats = trainer.evaluate()
-    if torch.distributed.get_rank() == 0:
-        print(f"Final evaluation reward: {final_reward:.4f}")
-        print(f"Final evaluation stats: {final_stats}")
-        
-        # Log max GPU memory usage
-        max_gpu_memory = max(trainer.metrics['gpu_memory_usage'])
-        print(f"Max GPU memory usage: {max_gpu_memory:.2f} MB")
+    if config.eval:
+        # Full eval set; also writes final_metrics.json and AlpacaEval-format generations
+        _, final_stats = trainer.evaluate(final=True)
+        if accelerator.is_main_process:
+            print(f"Final evaluation: {final_stats}")
+    if accelerator.is_main_process and trainer.metrics['gpu_memory_usage']:
+        print(f"Max GPU memory usage: {max(trainer.metrics['gpu_memory_usage']):.2f} GB")
 
-    # Save final model
-    if torch.distributed.get_rank() == 0:
-        trainer.save_checkpoint("final_model")
-
-    # Close trainer
+    trainer.save_checkpoint("final_model")
     trainer.close()
+
 
 def main():
     parser = argparse.ArgumentParser(description="Train a model using various instruction tuning methods.")
     parser.add_argument("config", type=str, help="Path to the method-specific configuration file")
     parser.add_argument("-o", "--overrides", nargs="*", default=[], help="Configuration overrides in the format key=value")
-    
     args = parser.parse_args()
 
     config = load_config(args.config, args.overrides)
-    
-    # Create output directory if it doesn't exist
     os.makedirs(config.output_dir, exist_ok=True)
-
-
     train(config)
 
 
